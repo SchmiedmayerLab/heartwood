@@ -9,18 +9,21 @@
 from __future__ import annotations
 
 import copy
-import importlib.util
+import hashlib
+import importlib
 import io
 import json
 import sys
 import urllib.error
+from collections.abc import Callable
 from datetime import UTC, datetime
 from email.message import Message
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 
 import pytest
+
+gke_project = importlib.import_module("gke_project")
 
 _TOOLS = Path(__file__).resolve().parents[2] / "tools"
 _PROJECT = "synthetic-project"
@@ -34,20 +37,6 @@ _LIMIT_EMAIL = f"heartwood-spend-limit{_SUFFIX}"
 _AGENT = f"serviceAccount:service-{_NUMBER}@gcp-sa-pubsub.iam.gserviceaccount.com"
 _TOKEN = "synthetic-access-token"
 _BILLING = "billingAccounts/000000-000000-000000"
-
-
-def _load() -> ModuleType:
-    specification = importlib.util.spec_from_file_location("gke_project", _TOOLS / "gke_project.py")
-    assert specification is not None
-    assert specification.loader is not None
-    module = importlib.util.module_from_spec(specification)
-    # Dataclasses look up their module while the module runs.
-    sys.modules["gke_project"] = module
-    specification.loader.exec_module(module)
-    return module
-
-
-gke_project = _load()
 
 
 def _flag(arguments: list[str], name: str) -> str:
@@ -78,7 +67,8 @@ class FakeProject:
             ]
         }
         self.impersonated = ""
-        self.accounts: set[str] = set()
+        # The node service account of a deployed cluster, which OpenTofu creates.
+        self.accounts: set[str] = {f"heartwood-reference-nodes{_SUFFIX}"}
         self.account_policies: dict[str, dict[str, Any]] = {}
         self.bucket: dict[str, Any] | None = None
         self.topics: set[str] = set()
@@ -94,16 +84,55 @@ class FakeProject:
         self.calls: list[list[str]] = []
         self.writes: list[tuple[str, ...]] = []
         self.sleeps: list[float] = []
+        # The seconds that passed in the run: its pauses and the time its commands took.
+        self.time = 0.0
         self.plain_keys: list[Path] = []
         self.deploy_failures = 0
+        # The seconds that one deployment takes.
+        self.deploy_seconds = 0
         self.budget_failures = 0
         self.channel_fails = False
+        # The number of 403 answers of the monitoring and billing budget APIs before they
+        # accept requests, as after the run enabled them.
+        self.channel_refusals = 0
+        self.budget_refusals = 0
         self.encryption_fails = False
         self.key_delete_fails = False
         self.overrides: dict[str, Any] = {}
         self.zones: dict[str, dict[str, Any]] = {"heartwood": {"etag": "BwZ1", "bindings": []}}
         self.zone_conflicts = 0
         self.requests: list[tuple[str, str, dict[str, Any] | None]] = []
+        # Deployments and the qualification from GitHub: the pool, its providers and the
+        # custom roles by name, the deployment function with its deployed files, the
+        # access policy of its service, and the qualification's repository with its
+        # cleanup policies and access policy.
+        self.pool: dict[str, Any] | None = None
+        self.providers: dict[str, dict[str, Any]] = {}
+        self.roles: dict[str, dict[str, Any]] = {}
+        self.registry: dict[str, Any] | None = None
+        self.registry_policy: dict[str, Any] = {"etag": "ACAB", "bindings": []}
+        self.deployment_function: dict[str, Any] | None = None
+        self.deployment_files: dict[str, bytes] = {}
+        self.deployment_arguments: list[str] = []
+        self.invokers: list[str] = []
+        self.deployment_failures = 0
+        # Refusals of the pool's creation while a new grant to the caller is not applied yet.
+        self.pool_refusals = 0
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.time += seconds
+
+    def clock(self) -> float:
+        return self.time
+
+    @property
+    def provider(self) -> dict[str, Any] | None:
+        return self.providers.get("heartwood")
+
+    @property
+    def role(self) -> dict[str, Any] | None:
+        return self.roles.get("heartwoodDeploymentFunction")
 
     # gcloud and openssl
 
@@ -163,7 +192,151 @@ class FakeProject:
             ),
             "dns managed-zones set-iam-policy": self._set_zone_policy,
             "projects remove-iam-policy-binding": self._unbind_project,
+            "iam workload-identity-pools describe": lambda _: (
+                self._json(self.pool) if self.pool else self._fail("NOT_FOUND")
+            ),
+            "iam workload-identity-pools create": self._create_pool,
+            "iam workload-identity-pools providers": self._providers,
+            "iam roles describe": lambda a: (
+                self._json(self.roles[a[3]]) if a[3] in self.roles else self._fail("NOT_FOUND")
+            ),
+            "iam roles create": self._set_role,
+            "iam roles update": self._set_role,
+            "functions describe heartwood-deployment": lambda _: (
+                self._json(self.deployment_function)
+                if self.deployment_function
+                else self._fail("NOT_FOUND")
+            ),
+            "functions deploy heartwood-deployment": self._deploy_deployment,
+            "run services get-iam-policy": lambda _: self._json(
+                {"bindings": [{"role": "roles/run.invoker", "members": list(self.invokers)}]}
+            ),
+            "run services add-iam-policy-binding": self._invoker,
+            "run services remove-iam-policy-binding": self._invoker,
+            "artifacts repositories describe": lambda a: (
+                self._registry(a) and self._json(self.registry)
+                if self.registry
+                else self._fail("NOT_FOUND")
+            ),
+            "artifacts repositories get-iam-policy": lambda a: (
+                self._registry(a) and self._json(self.registry_policy)
+            ),
+            "artifacts repositories create": self._create_registry,
+            "artifacts repositories set-cleanup-policies": self._cleanup,
+            "artifacts repositories add-iam-policy-binding": self._bind_registry,
         }
+
+    @staticmethod
+    def _registry(arguments: list[str]) -> bool:
+        assert arguments[3:6] == [
+            "heartwood-qualification",
+            "--location=us-central1",
+            f"--project={_PROJECT}",
+        ]
+        return True
+
+    def _create_registry(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        self._registry(arguments)
+        assert self.registry is None
+        assert _flag(arguments, "repository-format") == "docker"
+        self.registry = {"format": "DOCKER"}
+        self._write("create registry", arguments[3])
+        return self._ok()
+
+    def _cleanup(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        self._registry(arguments)
+        assert self.registry is not None
+        assert "--no-dry-run" in arguments
+        policies = json.loads(Path(_flag(arguments, "policy")).read_text())
+        self.registry["cleanupPolicies"] = {item["name"]: item for item in policies}
+        self.registry["cleanupPolicyDryRun"] = False
+        self._write("cleanup", json.dumps(policies, sort_keys=True))
+        return self._ok()
+
+    def _bind_registry(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        self._registry(arguments)
+        assert not any(item.startswith("--condition") for item in arguments)
+        member, role = _flag(arguments, "member"), _flag(arguments, "role")
+        self.registry_policy["bindings"].append({"role": role, "members": [member]})
+        self._write("registry binding", member, role)
+        return self._ok()
+
+    def _create_pool(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        assert arguments[3:6] == ["github", "--location=global", f"--project={_PROJECT}"]
+        if self.pool_refusals:
+            self.pool_refusals -= 1
+            return self._fail(
+                "ERROR: (gcloud.iam.workload-identity-pools.create) PERMISSION_DENIED"
+            )
+        self.pool = {"name": "github", "state": "ACTIVE"}
+        self._write("create pool", arguments[3])
+        return self._ok()
+
+    def _providers(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        verb, name = arguments[3], arguments[4]
+        assert name in {"heartwood", "heartwood-qualification"}
+        assert arguments[5:8] == [
+            "--workload-identity-pool=github",
+            "--location=global",
+            f"--project={_PROJECT}",
+        ]
+        if verb == "describe":
+            found = self.providers.get(name)
+            return self._json(found) if found else self._fail("NOT_FOUND")
+        assert verb == ("create-oidc" if name not in self.providers else "update-oidc")
+        assert not any(item.startswith("--allowed-audiences") for item in arguments)
+        mapping = dict(
+            item.split("=", 1) for item in _flag(arguments, "attribute-mapping").split(",")
+        )
+        self.providers[name] = {
+            "state": "ACTIVE",
+            "attributeCondition": _flag(arguments, "attribute-condition"),
+            "attributeMapping": mapping,
+            "oidc": {"issuerUri": _flag(arguments, "issuer-uri")},
+        }
+        self._write(verb, self.providers[name]["attributeCondition"])
+        return self._ok()
+
+    def _set_role(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        name = arguments[3]
+        assert name in {"heartwoodDeploymentFunction", "heartwoodQualification"}
+        assert arguments[2] == ("create" if name not in self.roles else "update")
+        assert f"--project={_PROJECT}" in arguments
+        self.roles[name] = {"includedPermissions": _flag(arguments, "permissions").split(",")}
+        self._write(f"{arguments[2]} role", *self.roles[name]["includedPermissions"])
+        return self._ok()
+
+    def _deploy_deployment(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        self._write("deploy deployment")
+        if self.deployment_failures:
+            self.deployment_failures -= 1
+            return self._fail("build failed")
+        source = Path(_flag(arguments, "source"))
+        self.deployment_files = {path.name: path.read_bytes() for path in source.iterdir()}
+        self.deployment_arguments = arguments
+        label = _flag(arguments, "update-labels").split("=", 1)
+        self.deployment_function = {
+            "state": "ACTIVE",
+            "labels": {label[0]: label[1]},
+            "serviceConfig": {"uri": "https://heartwood-deployment-abc123-uc.a.run.app"},
+        }
+        return self._ok()
+
+    def _invoker(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        assert arguments[3:6] == [
+            "heartwood-deployment",
+            "--region=us-central1",
+            f"--project={_PROJECT}",
+        ]
+        assert _flag(arguments, "role") == "roles/run.invoker"
+        member = _flag(arguments, "member")
+        if arguments[2].startswith("add"):
+            self.invokers.append(member)
+            self._write("invoker", member)
+        else:
+            self.invokers.remove(member)
+            self._write("invoker removal", member)
+        return self._ok()
 
     @staticmethod
     def _ok(stdout: str = "") -> Any:  # noqa: ANN401
@@ -279,6 +452,7 @@ class FakeProject:
 
     def _deploy(self, arguments: list[str]) -> Any:  # noqa: ANN401
         self._write("deploy")
+        self.time += self.deploy_seconds
         assert _flag(arguments, "memory") == "512Mi"
         if self.deploy_failures:
             self.deploy_failures -= 1
@@ -328,7 +502,10 @@ class FakeProject:
         self.requests.append((method, url, body))
         if url.startswith("https://monitoring.googleapis.com/"):
             if self.channel_fails:
-                raise gke_project.SetupError("GET notificationChannels answered 403")
+                raise gke_project.ApiError("GET notificationChannels answered 403", 403)
+            if self.channel_refusals:
+                self.channel_refusals -= 1
+                raise gke_project.ApiError(f"{method} notificationChannels answered 403", 403)
             if method == "GET":
                 return {"notificationChannels": self.channels}
             assert body is not None
@@ -337,6 +514,9 @@ class FakeProject:
             self._write("create channel")
             return channel
         assert url.startswith(f"https://billingbudgets.googleapis.com/v1/{_BILLING}")
+        if self.budget_refusals:
+            self.budget_refusals -= 1
+            raise gke_project.ApiError(f"{method} budgets answered 403", 403)
         if method == "GET":
             assert f"?scope=projects/{_PROJECT}" in url
             start = int(url.split("pageToken=")[1]) if "pageToken=" in url else 0
@@ -347,7 +527,7 @@ class FakeProject:
         assert body is not None
         if self.budget_failures:
             self.budget_failures -= 1
-            raise gke_project.SetupError(f"{method} budgets answered 400")
+            raise gke_project.ApiError(f"{method} budgets answered 400", 400)
         if method == "POST":
             self.budgets.append(
                 self._server_budget(body, f"{_BILLING}/budgets/{len(self.budgets)}")
@@ -374,7 +554,9 @@ def _setup(
     **options: Any,  # noqa: ANN401
 ) -> int:
     output = lines if lines is not None else []
-    gcloud = gke_project.Gcloud(project, sleep=project.sleeps.append)
+    gcloud = gke_project.Gcloud(
+        project, sleep=project.sleep, clock=project.clock, report=output.append
+    )
     setup = gke_project.Setup(
         gke_project.Options(project=_PROJECT, **options),
         gcloud,
@@ -858,6 +1040,52 @@ def test_a_budget_accepted_on_retry_activates_the_limit() -> None:
     assert lines[-1] == "The spend limit of 1000 USD per month is active."
 
 
+def test_a_newly_enabled_api_that_refuses_requests_is_retried_until_it_settled() -> None:
+    project = FakeProject()
+    project.channel_refusals = 2
+    project.budget_refusals = 2
+    lines: list[str] = []
+
+    assert _setup(project, lines) == 0
+
+    assert project.sleeps.count(gke_project.SETTLE_PAUSE) == 4
+    # The refusals are waited out without using the budget's own retries.
+    assert 30 not in project.sleeps
+    waits = [line for line in lines if line.startswith("Waiting for Google Cloud")]
+    assert sum("before setting up the alert channel" in line for line in waits) == 2
+    assert sum("before setting up the budget" in line for line in waits) == 2
+    assert lines[-1] == "The spend limit of 1000 USD per month is active."
+
+
+def test_a_refused_rest_call_without_a_change_is_not_waited_for() -> None:
+    project = FakeProject()
+    assert _setup(project) == 0
+    project.budget_refusals = 1
+    project.sleeps.clear()
+    lines: list[str] = []
+
+    assert _setup(project, lines) == 0
+
+    # The run changed nothing, so the refusal goes to the budget's own retries at once.
+    assert project.sleeps == [30]
+    assert not any(line.startswith("Waiting for Google Cloud") for line in lines)
+
+
+def test_a_refused_rest_call_that_outlasts_the_settling_time_uses_the_budget_retries() -> None:
+    project = FakeProject()
+    project.budget_refusals = 1000
+    lines: list[str] = []
+
+    assert _setup(project, lines) == 1
+
+    pauses = gke_project.SETTLE_SECONDS // gke_project.SETTLE_PAUSE
+    assert project.sleeps.count(gke_project.SETTLE_PAUSE) == pauses
+    assert project.sleeps.count(30) == 3
+    waits = [line for line in lines if "before setting up the budget" in line]
+    assert len(waits) == pauses
+    assert lines[-1] == "The spend limit is NOT active; the command can be run again."
+
+
 def test_an_unknown_channel_keeps_the_channels_of_the_existing_budget() -> None:
     project = FakeProject()
     _setup(project)
@@ -976,16 +1204,83 @@ def test_the_function_is_redeployed_when_its_label_differs() -> None:
     assert project.writes == [("deploy",)]
 
 
-def test_a_failed_deployment_leaves_the_spend_limit_inactive() -> None:
+def test_a_failed_deployment_without_a_change_is_tried_three_times() -> None:
     project = FakeProject()
+    assert _setup(project) == 0
+    assert project.function is not None
+    project.function["labels"] = {"heartwood-source": "outdated"}
     project.deploy_failures = 3
+    project.writes.clear()
+    project.sleeps.clear()
     lines: list[str] = []
 
     assert _setup(project, lines) == 1
 
     assert [entry[0] for entry in project.writes].count("deploy") == 3
-    assert project.sleeps.count(60) == 2
+    assert project.sleeps == [60, 60]
+    # The error of each attempt is shown as it fails.
+    assert lines.count("build failed") == 3
     assert lines[-1] == "The spend limit is NOT active; the command can be run again."
+
+
+def test_a_failed_deployment_after_a_change_is_retried_until_the_change_settled() -> None:
+    project = FakeProject()
+    project.deploy_failures = 1000
+    lines: list[str] = []
+
+    assert _setup(project, lines) == 1
+
+    assert project.sleeps == [60] * (gke_project.SETTLE_SECONDS // 60)
+    deploys = [entry[0] for entry in project.writes].count("deploy")
+    assert deploys == len(project.sleeps) + 1
+    assert lines[-1] == "The spend limit is NOT active; the command can be run again."
+
+
+def test_the_settling_time_of_a_deployment_includes_the_time_of_its_attempts() -> None:
+    project = FakeProject()
+    project.deploy_failures = 1000
+    project.deploy_seconds = 120
+    lines: list[str] = []
+
+    assert _setup(project, lines) == 1
+
+    deploys = [entry[0] for entry in project.writes].count("deploy")
+    # The attempts start 0, 3 and 6 minutes after the change, within its settling time,
+    # so each is followed by a wait; the fourth starts after it and is the last.
+    assert deploys == 4
+    assert project.sleeps.count(60) == 3
+    waits = [line for line in lines if line.startswith("Waiting for Google Cloud")]
+    assert len(waits) == 3
+    assert all("before deploying the spend limit function" in line for line in waits)
+    assert not any(line.startswith("The deployment did not succeed yet") for line in lines)
+    assert lines.count("build failed") == deploys
+
+
+def test_a_failed_deployment_without_an_error_output_prints_no_empty_line() -> None:
+    project = FakeProject()
+    project.overrides["functions deploy heartwood-spend-limit"] = gke_project.Result(1, "", "")
+    lines: list[str] = []
+
+    assert _setup(project, lines) == 1
+
+    start = lines.index("Deploying the spend limit function.")
+    end = lines.index("The spend limit function was not deployed; continuing with the rest.")
+    assert end - start > 1
+    assert "" not in lines[start:end]
+
+
+def test_a_deployment_that_ran_out_of_time_is_not_repeated() -> None:
+    project = FakeProject()
+    timeout = gke_project.Result(124, "", "gcloud did not finish within 1800 seconds")
+    project.overrides["functions deploy heartwood-spend-limit"] = timeout
+    lines: list[str] = []
+
+    assert _setup(project, lines) == 1
+
+    deploys = [call for call in project.calls if call[1:3] == ["functions", "deploy"]]
+    assert len(deploys) == 1
+    assert 60 not in project.sleeps
+    assert "gcloud did not finish within 1800 seconds" in lines
 
 
 def test_a_deployment_that_succeeds_on_retry_activates_the_limit() -> None:
@@ -1052,6 +1347,12 @@ def test_malformed_json_ends_with_a_message_and_the_status_line() -> None:
 
     assert "gcloud projects describe synthetic-project answered with malformed JSON" in lines
     assert lines[-1] == "Nothing changed; the spend limit was not checked."
+
+
+def test_a_command_receives_its_text_input_and_otherwise_an_empty_input() -> None:
+    echo = [sys.executable, "-c", "import sys; sys.stdout.write(sys.stdin.read())"]
+    assert gke_project.run_command(echo, "synthetic input").stdout == "synthetic input"
+    assert gke_project.run_command(echo).stdout == ""
 
 
 def test_a_missing_command_is_reported_without_a_traceback() -> None:
@@ -1247,6 +1548,77 @@ def test_without_a_dns_zone_a_project_dns_role_stays() -> None:
     assert _setup(project) == 0
 
     assert not [entry for entry in project.writes if entry[0] in ("project removal", "zone policy")]
+
+
+def test_a_zone_grant_that_is_held_on_a_second_reading_is_not_reported() -> None:
+    project = FakeProject()
+    project.zone_conflicts = 1
+    original = project._set_zone_policy
+
+    def conflict_then_held(arguments: list[str]) -> Any:  # noqa: ANN401
+        result = original(arguments)
+        # The concurrent change was the same grant.
+        project.zones["heartwood"]["bindings"] = [
+            {"role": "roles/dns.admin", "members": [_OPERATOR]}
+        ]
+        return result
+
+    project._set_zone_policy = conflict_then_held  # type: ignore[method-assign]
+    lines: list[str] = []
+
+    assert _setup(project, lines, dns_zone="heartwood") == 0
+
+    assert 10 in project.sleeps
+    assert (
+        "The IAM policy of the managed zone heartwood changed concurrently; "
+        "trying again in 10 seconds."
+    ) in lines
+    assert not any(line.startswith("Granted") and "managed zone" in line for line in lines)
+
+
+def test_a_zone_policy_refusal_without_a_change_stops_at_once() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    gcloud = gke_project.Gcloud(
+        project, sleep=project.sleep, clock=project.clock, report=lambda _line: None
+    )
+    project.overrides["dns managed-zones set-iam-policy"] = gke_project.Result(
+        1, "", "PERMISSION_DENIED"
+    )
+    setup = gke_project.Setup(
+        gke_project.Options(project=_PROJECT, dns_zone="heartwood"),
+        gcloud,
+        project.api,
+        lambda _prompt: "y",
+        lambda _line: None,
+        {},
+    )
+
+    with pytest.raises(gke_project.SetupError, match="PERMISSION_DENIED"):
+        setup._grant_on_zone(gke_project.Grant(_OPERATOR, "roles/dns.admin"))
+    assert project.sleeps == []
+
+
+def test_a_zone_policy_refusal_after_a_change_waits_and_reads_the_policy_again() -> None:
+    project = FakeProject()
+    refusals = [gke_project.Result(1, "", "PERMISSION_DENIED")] * 2
+    original = project._set_zone_policy
+
+    def refuse_then_set(arguments: list[str]) -> Any:  # noqa: ANN401
+        return refusals.pop() if refusals else original(arguments)
+
+    project._set_zone_policy = refuse_then_set  # type: ignore[method-assign]
+    lines: list[str] = []
+
+    assert _setup(project, lines, dns_zone="heartwood") == 0
+
+    assert {"role": "roles/dns.admin", "members": [_OPERATOR]} in project.zones["heartwood"][
+        "bindings"
+    ]
+    assert project.sleeps.count(gke_project.SETTLE_PAUSE) == 2
+    reads = [
+        call for call in project.calls if call[1:4] == ["dns", "managed-zones", "get-iam-policy"]
+    ]
+    assert len(reads) >= 3
 
 
 def test_a_concurrent_zone_policy_change_is_read_again_and_kept() -> None:
@@ -1495,3 +1867,737 @@ def test_the_cost_check_shows_the_plans_and_warns_about_a_stale_backup() -> None
     assert "Backup plan heartwood-reference (us-central1, 2 namespaces" in text
     assert "Total: 0.0249 USD per hour" in text
     assert "WARNING: no backup succeeded since the last two scheduled times" in text
+
+
+# Deployments from GitHub.
+
+_DEPLOYMENT_EMAIL = f"heartwood-deployment{_SUFFIX}"
+_DEPLOYMENT_FUNCTION = f"serviceAccount:heartwood-deployment-function{_SUFFIX}"
+_PRINCIPALS = (
+    f"principalSet://iam.googleapis.com/projects/{_NUMBER}/locations/global/"
+    "workloadIdentityPools/github/attribute.environment/dev"
+)
+_CONDITION = (
+    "assertion.repository_id == '1292868982' && "
+    "assertion.repository_owner_id == '286150337' && "
+    "assertion.environment == 'dev' && "
+    "assertion.ref == 'refs/heads/main' && "
+    "assertion.job_workflow_ref == "
+    "'SchmiedmayerLab/heartwood/.github/workflows/platform-deployment.yml@refs/heads/main' && "
+    "assertion.workflow_ref == "
+    "'SchmiedmayerLab/heartwood/.github/workflows/continuous-deployment.yml@refs/heads/main'"
+)
+
+
+def test_the_provider_accepts_exactly_the_deployment_workflow_of_the_environment() -> None:
+    assert gke_project.provider_condition("dev") == _CONDITION
+    assert gke_project.DEPLOYMENT_ENVIRONMENTS == {
+        "dev": ("refs/heads/main", ".github/workflows/continuous-deployment.yml")
+    }
+    with pytest.raises(SystemExit):
+        gke_project.parse(["setup", "--project", _PROJECT, "--deployment", "prod"])
+
+
+def test_a_refusal_after_a_new_grant_is_retried_until_the_grant_applies() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    project.pool_refusals = 2
+    lines: list[str] = []
+
+    assert _setup(project, lines, deployment="dev", budget=None) == 0
+
+    assert project.pool is not None
+    waits = [line for line in lines if line.startswith("Waiting for Google Cloud")]
+    assert len(waits) == 2
+    assert project.sleeps.count(gke_project.SETTLE_PAUSE) == 2
+
+
+def test_a_refusal_that_outlasts_the_settling_time_stops_the_setup() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    project.pool_refusals = 1000
+    lines: list[str] = []
+
+    assert _setup(project, lines, deployment="dev", budget=None) == 1
+
+    assert project.pool is None
+    waited = sum(pause for pause in project.sleeps if pause == gke_project.SETTLE_PAUSE)
+    assert waited == gke_project.SETTLE_SECONDS
+    assert any("PERMISSION_DENIED" in line for line in lines)
+    assert "The deployment function is NOT deployed; the command can be run again." in lines
+
+
+def test_a_refusal_without_a_change_in_the_run_stops_at_once() -> None:
+    project = FakeProject()
+    gcloud = gke_project.Gcloud(
+        project, sleep=project.sleep, clock=project.clock, report=lambda _line: None
+    )
+    project.overrides["services enable"] = gke_project.Result(1, "", "PERMISSION_DENIED")
+
+    with pytest.raises(gke_project.SetupError, match="PERMISSION_DENIED"):
+        gcloud.output("services", "enable", "sts.googleapis.com")
+    assert project.sleeps == []
+
+
+def test_a_deployment_setup_creates_the_trust_the_identities_and_the_function() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    lines: list[str] = []
+    assert _setup(project, lines, deployment="dev", budget=None) == 0
+    assert "sts.googleapis.com" in project.enabled
+    assert project.provider == {
+        "state": "ACTIVE",
+        "attributeCondition": _CONDITION,
+        "attributeMapping": {
+            "google.subject": "assertion.sub",
+            "attribute.environment": "assertion.environment",
+        },
+        "oidc": {"issuerUri": "https://token.actions.githubusercontent.com"},
+    }
+    assert project.role == {
+        "includedPermissions": ["container.clusters.connect", "container.clusters.get"]
+    }
+    for name in (
+        "heartwood-deployment",
+        "heartwood-deployment-function",
+        "heartwood-deployment-build",
+    ):
+        assert f"{name}{_SUFFIX}" in project.accounts
+    # The function's account holds the custom role and no other, and the identity that
+    # GitHub acts as holds no project role at all.
+    assert _granted(project, _DEPLOYMENT_FUNCTION) == {
+        f"projects/{_PROJECT}/roles/heartwoodDeploymentFunction"
+    }
+    assert _granted(project, f"serviceAccount:{_DEPLOYMENT_EMAIL}") == set()
+    assert _granted(project, f"serviceAccount:heartwood-deployment-build{_SUFFIX}") == {
+        "roles/cloudbuild.builds.builder"
+    }
+    assert (
+        "account binding",
+        _DEPLOYMENT_EMAIL,
+        _PRINCIPALS,
+        "roles/iam.workloadIdentityUser",
+        "",
+    ) in (project.writes)
+    assert project.invokers == [f"serviceAccount:{_DEPLOYMENT_EMAIL}"]
+    # No key is created for any account.
+    assert not any(entry[0] == "create key" for entry in project.writes)
+    arguments = project.deployment_arguments
+    assert "--trigger-http" in arguments
+    assert "--no-allow-unauthenticated" in arguments
+    assert "--entry-point=deployment" in arguments
+    assert _flag(arguments, "service-account") == f"heartwood-deployment-function{_SUFFIX}"
+    assert dict(item.split("=", 1) for item in _flag(arguments, "set-env-vars").split(",")) == {
+        "DEPLOYMENT_ENVIRONMENT": "dev",
+        "DEPLOYMENT_PROJECT": _PROJECT,
+        "DEPLOYMENT_CLUSTER_LOCATION": "us-central1-a",
+        "DEPLOYMENT_CLUSTER": "heartwood-reference",
+        "DEPLOYMENT_REPOSITORY": "SchmiedmayerLab/heartwood",
+        "DEPLOYMENT_REPOSITORY_ID": "1292868982",
+        "DEPLOYMENT_SOURCE_REF": "refs/heads/main",
+    }
+    # The function is deployed as main.py next to the record parser it imports.
+    gke = _TOOLS.parent / "infrastructure/gke"
+    assert project.deployment_files == {
+        "main.py": (gke / "deployment/function.py").read_bytes(),
+        "requirements.txt": (gke / "deployment/requirements.txt").read_bytes(),
+        "publish_images.py": (_TOOLS / "publish_images.py").read_bytes(),
+    }
+    provider = (
+        f"projects/{_NUMBER}/locations/global/workloadIdentityPools/github/providers/heartwood"
+    )
+    assert f"  WORKLOAD_IDENTITY_PROVIDER={provider}" in lines
+    assert f"  DEPLOYMENT_SERVICE_ACCOUNT={_DEPLOYMENT_EMAIL}" in lines
+    assert "  DEPLOYMENT_FUNCTION_URL=https://heartwood-deployment-abc123-uc.a.run.app" in lines
+    assert lines[-1] == "The deployment function for the environment dev is deployed."
+
+    # A second run changes nothing.
+    project.writes.clear()
+    assert _setup(project, deployment="dev", budget=None) == 0
+    assert project.writes == []
+
+
+def test_the_plan_names_the_condition_before_anything_changes() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    lines: list[str] = []
+    assert _setup(project, lines, answer="n", deployment="dev", budget=None) == 0
+    assert project.writes == []
+    text = "\n".join(lines)
+    assert "create the workload identity pool github" in text
+    assert f"with the condition {_CONDITION}" in text
+    assert "create the role heartwoodDeploymentFunction with container.clusters.connect" in text
+    assert f"let only {_DEPLOYMENT_EMAIL} invoke it" in text
+    assert f"grant roles/iam.workloadIdentityUser to {_PRINCIPALS} on {_DEPLOYMENT_EMAIL}" in text
+
+
+def test_a_provider_with_another_condition_is_updated_to_the_exact_one() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    assert _setup(project, deployment="dev", budget=None) == 0
+    assert project.provider is not None
+    project.provider["attributeCondition"] = "assertion.repository == 'SchmiedmayerLab/heartwood'"
+    project.writes.clear()
+    assert _setup(project, deployment="dev", budget=None) == 0
+    assert project.writes == [("update-oidc", _CONDITION)]
+
+
+def test_a_role_with_other_permissions_is_brought_back_to_its_two() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    assert _setup(project, deployment="dev", budget=None) == 0
+    assert project.role is not None
+    project.role["includedPermissions"].append("container.secrets.get")
+    project.writes.clear()
+    assert _setup(project, deployment="dev", budget=None) == 0
+    assert project.writes == [
+        ("update role", "container.clusters.connect", "container.clusters.get")
+    ]
+
+
+def test_other_invokers_of_the_function_are_removed() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    assert _setup(project, deployment="dev", budget=None) == 0
+    project.invokers.append("allUsers")
+    lines: list[str] = []
+    assert _setup(project, lines, deployment="dev", budget=None) == 0
+    assert project.invokers == [f"serviceAccount:{_DEPLOYMENT_EMAIL}"]
+    assert "Removed roles/run.invoker of allUsers on the function heartwood-deployment." in lines
+
+
+@pytest.mark.parametrize(
+    ("resource", "state", "message"),
+    [
+        ("pool", {"state": "DELETED"}, "workload identity pool github"),
+        ("provider", {"state": "DELETED"}, "provider heartwood"),
+        ("provider", {"disabled": True}, "provider heartwood"),
+        ("role", {"deleted": True}, "role heartwoodDeploymentFunction"),
+        (
+            "provider",
+            {"oidc": {"allowedAudiences": ["other"]}},
+            "allowed audiences or signing keys",
+        ),
+        ("provider", {"oidc": {"jwksJson": "{}"}}, "allowed audiences or signing keys"),
+    ],
+)
+def test_a_deleted_disabled_or_widened_trust_stops_the_setup_before_any_change(
+    resource: str, state: dict[str, Any], message: str
+) -> None:
+    project = FakeProject(roles=("roles/owner",))
+    assert _setup(project, deployment="dev", budget=None) == 0
+    getattr(project, resource).update(state)
+    project.writes.clear()
+    lines: list[str] = []
+    assert _setup(project, lines, deployment="dev", budget=None) == 1
+    assert project.writes == []
+    assert message in lines[0]
+
+
+def test_a_function_that_does_not_deploy_fails_the_setup_and_grants_no_invoker() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    project.deployment_failures = 1000
+    lines: list[str] = []
+    assert _setup(project, lines, deployment="dev", budget=None) == 1
+    assert project.invokers == []
+    assert not any(line.startswith("  DEPLOYMENT_FUNCTION_URL") for line in lines)
+    assert lines[-1] == "The deployment function is NOT deployed; the command can be run again."
+    # The next run completes the setup.
+    project.deployment_failures = 0
+    assert _setup(project, deployment="dev", budget=None) == 0
+    assert project.invokers == [f"serviceAccount:{_DEPLOYMENT_EMAIL}"]
+
+
+def test_a_caller_without_owner_receives_the_roles_for_the_deployment_setup() -> None:
+    project = FakeProject()
+    assert _setup(project, deployment="dev", budget=None) == 0
+    assert _granted(project, _CALLER) >= {
+        "roles/iam.workloadIdentityPoolAdmin",
+        "roles/iam.roleAdmin",
+        "roles/run.admin",
+    }
+
+
+def test_the_spend_limit_and_the_deployment_function_are_set_up_together() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    lines: list[str] = []
+    assert _setup(project, lines, deployment="dev") == 0
+    assert project.function is not None
+    assert project.deployment_function is not None
+    assert "The spend limit of 1000 USD per month is active." in lines
+    assert lines[-1] == "The deployment function for the environment dev is deployed."
+    # Without the option, a later run leaves the deployment setup as it is.
+    project.writes.clear()
+    assert _setup(project) == 0
+    assert project.writes == []
+
+
+def test_the_deployed_source_of_the_spend_limit_function_keeps_its_label() -> None:
+    arguments = gke_project._deploy_arguments(_PROJECT, Path("function"))
+    assert gke_project._function_hash(gke_project.LIMIT_FILES, arguments) == (
+        _label_of_the_files_in_their_directory(arguments)
+    )
+
+
+def _label_of_the_files_in_their_directory(arguments: list[str]) -> str:
+    digest = hashlib.sha256()
+    source = _TOOLS.parent / "infrastructure/gke/spend-limit"
+    for name in ("main.py", "requirements.txt"):
+        digest.update(name.encode() + b"\0" + (source / name).read_bytes() + b"\0")
+    digest.update("\0".join(arguments).encode())
+    return digest.hexdigest()[:32]
+
+
+def test_a_command_that_runs_out_of_time_fails_with_status_124(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def expire(arguments: list[str], **_options: Any) -> Any:  # noqa: ANN401
+        raise gke_project.subprocess.TimeoutExpired(arguments, gke_project.COMMAND_TIMEOUT)
+
+    monkeypatch.setattr(gke_project.subprocess, "run", expire)
+
+    result = gke_project.run_command(["gcloud", "functions", "deploy"])
+
+    assert result.returncode == 124
+    assert str(gke_project.COMMAND_TIMEOUT) in result.stderr
+
+
+def test_a_new_account_that_is_not_found_yet_is_retried() -> None:
+    project = FakeProject()
+    missing = [f"NOT_FOUND: Service account {_OPERATOR_EMAIL} does not exist."] * 2
+    original = project._bind_account
+
+    def not_found_then_bind(arguments: list[str]) -> Any:  # noqa: ANN401
+        return project._fail(missing.pop()) if missing else original(arguments)
+
+    project._bind_account = not_found_then_bind  # type: ignore[method-assign]
+    lines: list[str] = []
+
+    assert _setup(project, lines) == 0
+
+    assert project.sleeps.count(gke_project.SETTLE_PAUSE) == 2
+    assert (
+        f"Granted roles/iam.serviceAccountTokenCreator to {_CALLER} on {_OPERATOR_EMAIL}." in lines
+    )
+
+
+def test_a_refusal_of_the_first_change_stops_the_setup_at_once() -> None:
+    project = FakeProject()
+    project.overrides["services enable"] = gke_project.Result(1, "", "PERMISSION_DENIED")
+    lines: list[str] = []
+
+    assert _setup(project, lines) == 1
+
+    assert project.sleeps == []
+    assert not any(line.startswith("Waiting for Google Cloud") for line in lines)
+    assert [call[1:3] for call in project.calls].count(["services", "enable"]) == 1
+
+
+def test_a_missing_pubsub_agent_is_waited_for_briefly_and_the_setup_continues() -> None:
+    project = FakeProject()
+    original = project._bind_account
+
+    def without_agent(arguments: list[str]) -> Any:  # noqa: ANN401
+        if f"--member={_AGENT}" in arguments:
+            return project._fail(f"INVALID_ARGUMENT: Service account {_AGENT} does not exist.")
+        return original(arguments)
+
+    project._bind_account = without_agent  # type: ignore[method-assign]
+    lines: list[str] = []
+
+    assert _setup(project, lines) == 0
+
+    # The account was just created, so the binding waits, but only for the short bound.
+    waited = sum(pause for pause in project.sleeps if pause == gke_project.SETTLE_PAUSE)
+    assert waited == gke_project.AGENT_LIMIT
+    assert any(line.endswith("The Pub/Sub service agent binding was not added.") for line in lines)
+    assert lines[-1] == "The spend limit of 1000 USD per month is active."
+
+
+def test_a_key_of_a_new_operator_that_is_not_found_yet_is_created_after_a_wait(
+    tmp_path: Path,
+) -> None:
+    project = FakeProject()
+    missing = [f"NOT_FOUND: Service account {_OPERATOR_EMAIL} does not exist."]
+    original = project._keys
+
+    def not_found_then_create(arguments: list[str]) -> Any:  # noqa: ANN401
+        if arguments[3] == "create" and missing:
+            return project._fail(missing.pop())
+        return original(arguments)
+
+    project._keys = not_found_then_create  # type: ignore[method-assign]
+    output = tmp_path / "credentials.pem"
+
+    assert _setup(project, encrypt_to=tmp_path / "recipient.pem", output=output) == 0
+
+    assert output.read_text(encoding="utf-8") == "encrypted key"
+    assert project.sleeps.count(gke_project.SETTLE_PAUSE) == 1
+
+
+def test_the_settling_time_counts_from_the_last_change_across_calls() -> None:
+    project = FakeProject()
+    gcloud = gke_project.Gcloud(
+        project, sleep=project.sleep, clock=project.clock, report=lambda _line: None
+    )
+    project.overrides["services enable"] = gke_project.Result(1, "", "PERMISSION_DENIED")
+    gcloud.changed()
+
+    for _ in range(2):
+        with pytest.raises(gke_project.SetupError, match="PERMISSION_DENIED"):
+            gcloud.output("services", "enable", "sts.googleapis.com")
+    # The second call waits no more, because the time since the change is spent.
+    assert sum(project.sleeps) == gke_project.SETTLE_SECONDS
+
+    gcloud.changed()
+    with pytest.raises(gke_project.SetupError, match="PERMISSION_DENIED"):
+        gcloud.output("services", "enable", "sts.googleapis.com")
+    assert sum(project.sleeps) == 2 * gke_project.SETTLE_SECONDS
+
+
+# The GKE qualification from GitHub.
+
+_QUALIFICATION_EMAIL = f"heartwood-qualification{_SUFFIX}"
+_QUALIFICATION = f"serviceAccount:{_QUALIFICATION_EMAIL}"
+_NODES = f"serviceAccount:heartwood-reference-nodes{_SUFFIX}"
+_QUALIFICATION_PRINCIPALS = (
+    f"principalSet://iam.googleapis.com/projects/{_NUMBER}/locations/global/"
+    "workloadIdentityPools/github/attribute.environment/gke-qualification"
+)
+_QUALIFICATION_CONDITION = (
+    "assertion.repository_id == '1292868982' && "
+    "assertion.repository_owner_id == '286150337' && "
+    "assertion.environment == 'gke-qualification' && "
+    "assertion.ref == 'refs/heads/main' && "
+    "assertion.job_workflow_ref == "
+    "'SchmiedmayerLab/heartwood/.github/workflows/gke-qualification.yml@refs/heads/main' && "
+    "assertion.workflow_ref == "
+    "'SchmiedmayerLab/heartwood/.github/workflows/gke-qualification.yml@refs/heads/main'"
+)
+
+
+def test_the_qualification_provider_accepts_exactly_the_qualification_workflow_on_main() -> None:
+    assert gke_project.provider_condition("gke-qualification") == _QUALIFICATION_CONDITION
+    assert gke_project.provider_name("gke-qualification") == "heartwood-qualification"
+    assert gke_project.provider_name("dev") == "heartwood"
+
+
+def test_a_qualification_setup_creates_the_trust_the_identity_and_the_registry() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    lines: list[str] = []
+    assert _setup(project, lines, qualification=True, budget=None) == 0
+    assert {"sts.googleapis.com", "artifactregistry.googleapis.com"} <= project.enabled
+    assert project.providers == {
+        "heartwood-qualification": {
+            "state": "ACTIVE",
+            "attributeCondition": _QUALIFICATION_CONDITION,
+            "attributeMapping": {
+                "google.subject": "assertion.sub",
+                "attribute.environment": "assertion.environment",
+            },
+            "oidc": {"issuerUri": "https://token.actions.githubusercontent.com"},
+        }
+    }
+    assert project.roles == {
+        "heartwoodQualification": {
+            "includedPermissions": ["container.clusters.connect", "container.clusters.get"]
+        }
+    }
+    assert _QUALIFICATION_EMAIL in project.accounts
+    # The identity holds the custom role on the project and writes to the repository only.
+    assert _granted(project, _QUALIFICATION) == {
+        f"projects/{_PROJECT}/roles/heartwoodQualification"
+    }
+    assert (
+        "account binding",
+        _QUALIFICATION_EMAIL,
+        _QUALIFICATION_PRINCIPALS,
+        "roles/iam.workloadIdentityUser",
+        "",
+    ) in project.writes
+    assert ("registry binding", _QUALIFICATION, "roles/artifactregistry.writer") in project.writes
+    # The nodes read this repository alone and hold no project role for it.
+    assert (
+        "registry binding",
+        _NODES,
+        "roles/artifactregistry.reader",
+    ) in project.writes
+    assert _granted(project, _NODES) == set()
+    assert project.registry == {
+        "format": "DOCKER",
+        "cleanupPolicies": {
+            "delete-after-14-days": {
+                "name": "delete-after-14-days",
+                "action": {"type": "Delete"},
+                "condition": {"tagState": "any", "olderThan": "14d"},
+            }
+        },
+        "cleanupPolicyDryRun": False,
+    }
+    assert not any(entry[0] == "create key" for entry in project.writes)
+    # No deployment identity or function comes with the qualification.
+    assert f"heartwood-deployment{_SUFFIX}" not in project.accounts
+    assert project.deployment_function is None
+    provider = (
+        f"projects/{_NUMBER}/locations/global/workloadIdentityPools/github/providers/"
+        "heartwood-qualification"
+    )
+    variables = lines[lines.index("Variables of the GitHub environment gke-qualification:") :]
+    assert variables[1:7] == [
+        f"  WORKLOAD_IDENTITY_PROVIDER={provider}",
+        f"  QUALIFICATION_SERVICE_ACCOUNT={_QUALIFICATION_EMAIL}",
+        f"  QUALIFICATION_REGISTRY=us-central1-docker.pkg.dev/{_PROJECT}/heartwood-qualification",
+        f"  GKE_PROJECT={_PROJECT}",
+        "  GKE_LOCATION=us-central1-a",
+        "  GKE_CLUSTER=heartwood-reference",
+    ]
+    assert lines[-1] == "The environment gke-qualification can sign in to the project."
+
+    # A second run changes nothing.
+    project.writes.clear()
+    assert _setup(project, qualification=True, budget=None) == 0
+    assert project.writes == []
+
+
+def test_the_qualification_plan_names_every_change_before_anything_changes() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    lines: list[str] = []
+    assert _setup(project, lines, answer="n", qualification=True, budget=None) == 0
+    assert project.writes == []
+    text = "\n".join(lines)
+    for expected in (
+        "create the workload identity pool github",
+        "create the provider heartwood-qualification of the pool for tokens of "
+        "https://token.actions.githubusercontent.com with the condition "
+        + _QUALIFICATION_CONDITION,
+        "create the role heartwoodQualification with container.clusters.connect and "
+        "container.clusters.get",
+        f"create the service account {_QUALIFICATION_EMAIL}",
+        f"grant projects/{_PROJECT}/roles/heartwoodQualification to {_QUALIFICATION} "
+        "on the project",
+        f"grant roles/iam.workloadIdentityUser to {_QUALIFICATION_PRINCIPALS} "
+        f"on {_QUALIFICATION_EMAIL}",
+        "create the Docker repository heartwood-qualification of Artifact Registry in us-central1",
+        "let the repository heartwood-qualification delete images 14 days after they were pushed",
+        f"grant roles/artifactregistry.writer to {_QUALIFICATION} on the repository "
+        "heartwood-qualification",
+    ):
+        assert expected in text
+
+
+def test_deployments_and_the_qualification_share_the_pool_with_a_provider_each() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    lines: list[str] = []
+    assert _setup(project, lines, deployment="dev", qualification=True, budget=None) == 0
+    assert [entry for entry in project.writes if entry[0] == "create pool"] == [
+        ("create pool", "github")
+    ]
+    assert {name: item["attributeCondition"] for name, item in project.providers.items()} == {
+        "heartwood": _CONDITION,
+        "heartwood-qualification": _QUALIFICATION_CONDITION,
+    }
+    assert set(project.roles) == {"heartwoodDeploymentFunction", "heartwoodQualification"}
+    assert lines[-2:] == [
+        "The deployment function for the environment dev is deployed.",
+        "The environment gke-qualification can sign in to the project.",
+    ]
+    # A later run without --qualification leaves the qualification setup as it is.
+    project.writes.clear()
+    assert _setup(project, deployment="dev", budget=None) == 0
+    assert project.writes == []
+
+
+def test_a_registry_that_only_reports_its_cleanup_is_set_to_delete() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    assert _setup(project, qualification=True, budget=None) == 0
+    assert project.registry is not None
+    project.registry["cleanupPolicyDryRun"] = True
+    project.writes.clear()
+    assert _setup(project, qualification=True, budget=None) == 0
+    assert [entry[0] for entry in project.writes] == ["cleanup"]
+
+
+def test_a_qualification_setup_before_the_cluster_exists_fails_until_the_nodes_can_read() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    project.accounts.clear()
+    lines: list[str] = []
+    assert _setup(project, lines, qualification=True, budget=None) == 1
+    assert "grant no role to the nodes" in "\n".join(lines)
+    assert any(line.startswith("  QUALIFICATION_REGISTRY") for line in lines)
+    assert lines[-1] == (
+        "The environment gke-qualification can sign in to the project, but the cluster's "
+        "nodes can NOT pull from heartwood-qualification: "
+        f"heartwood-reference-nodes{_SUFFIX} does not exist; deploy the cluster and run the "
+        "command again."
+    )
+    # Once the cluster is deployed, a second run grants the nodes their read access.
+    project.accounts.add(f"heartwood-reference-nodes{_SUFFIX}")
+    project.writes.clear()
+    assert _setup(project, qualification=True, budget=None) == 0
+    assert project.writes == [("registry binding", _NODES, "roles/artifactregistry.reader")]
+
+
+def test_a_cleanup_policy_of_another_age_is_set_again() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    assert _setup(project, qualification=True, budget=None) == 0
+    assert project.registry is not None
+    # The API answers in its own form, which counts as current.
+    project.registry["cleanupPolicies"] = {
+        "delete-after-14-days": {
+            "id": "delete-after-14-days",
+            "action": "DELETE",
+            "condition": {"tagState": "ANY", "olderThan": "1209600s"},
+        }
+    }
+    project.writes.clear()
+    assert _setup(project, qualification=True, budget=None) == 0
+    assert project.writes == []
+    project.registry["cleanupPolicies"]["delete-after-14-days"]["condition"]["olderThan"] = (
+        "31536000s"
+    )
+    assert _setup(project, qualification=True, budget=None) == 0
+    assert [entry[0] for entry in project.writes] == ["cleanup"]
+
+
+def test_a_deleted_qualification_provider_stops_the_setup_before_any_change() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    assert _setup(project, qualification=True, budget=None) == 0
+    project.providers["heartwood-qualification"]["state"] = "DELETED"
+    project.writes.clear()
+    lines: list[str] = []
+    assert _setup(project, lines, qualification=True, budget=None) == 1
+    assert project.writes == []
+    assert "provider heartwood-qualification" in lines[0]
+
+
+def test_a_caller_without_owner_receives_the_roles_for_the_qualification_setup() -> None:
+    project = FakeProject()
+    assert _setup(project, qualification=True, budget=None) == 0
+    assert _granted(project, _CALLER) >= {
+        "roles/iam.workloadIdentityPoolAdmin",
+        "roles/iam.roleAdmin",
+        "roles/artifactregistry.admin",
+    }
+
+
+def test_the_qualification_option_is_parsed() -> None:
+    assert gke_project.parse(["setup", "--project", _PROJECT, "--qualification"]).qualification
+    assert not gke_project.parse(["setup", "--project", _PROJECT]).qualification
+
+
+def test_a_registry_binding_of_a_new_qualification_identity_waits_until_it_is_found() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    missing = [f"NOT_FOUND: Service account {_QUALIFICATION_EMAIL} does not exist."] * 2
+    original = project._bind_registry
+
+    def not_found_then_bind(arguments: list[str]) -> Any:  # noqa: ANN401
+        return project._fail(missing.pop()) if missing else original(arguments)
+
+    project._bind_registry = not_found_then_bind  # type: ignore[method-assign]
+    lines: list[str] = []
+
+    assert _setup(project, lines, qualification=True, budget=None) == 0
+
+    assert project.sleeps.count(gke_project.SETTLE_PAUSE) == 2
+    assert any(
+        line.startswith("Waiting for Google Cloud to apply the changes before gcloud artifacts")
+        for line in lines
+    )
+    assert ("registry binding", _QUALIFICATION, "roles/artifactregistry.writer") in project.writes
+
+
+def _qualified_project() -> FakeProject:
+    """Return a project after a complete qualification setup, with its writes cleared."""
+    project = FakeProject(roles=("roles/owner",))
+    assert _setup(project, qualification=True, budget=None) == 0
+    project.writes.clear()
+    project.sleeps.clear()
+    return project
+
+
+def _refuse_once(project: FakeProject, handler: str, when: Callable[[list[str]], bool]) -> None:
+    """Let a handler answer NOT_FOUND to its first matching command, as before a change applies."""
+    original = getattr(project, handler)
+    refused: list[bool] = []
+
+    def refuse(arguments: list[str]) -> Any:  # noqa: ANN401
+        if not refused and when(arguments):
+            refused.append(True)
+            return project._fail("NOT_FOUND: The resource was not found.")
+        return original(arguments)
+
+    setattr(project, handler, refuse)
+
+
+def _waited_once(project: FakeProject, lines: list[str], step: str) -> None:
+    assert project.sleeps == [gke_project.SETTLE_PAUSE]
+    assert any(
+        line.startswith(f"Waiting for Google Cloud to apply the changes before {step}")
+        for line in lines
+    )
+
+
+# Each test below changes one thing in a set-up project, so only the mark of that change
+# lets the next step wait; the qualification account exists and is not created again.
+
+
+def test_the_cleanup_policy_of_a_new_repository_waits_until_the_repository_is_found() -> None:
+    project = _qualified_project()
+    project.registry = None
+    _refuse_once(project, "_cleanup", lambda _arguments: True)
+    lines: list[str] = []
+    assert _setup(project, lines, qualification=True, budget=None) == 0
+    _waited_once(project, lines, "gcloud artifacts repositories")
+    assert [entry[0] for entry in project.writes][:2] == ["create registry", "cleanup"]
+
+
+def test_the_first_registry_binding_waits_after_the_cleanup_policy_changed() -> None:
+    project = _qualified_project()
+    assert project.registry is not None
+    project.registry["cleanupPolicyDryRun"] = True
+    project.registry_policy["bindings"] = []
+    _refuse_once(project, "_bind_registry", lambda _arguments: True)
+    lines: list[str] = []
+    assert _setup(project, lines, qualification=True, budget=None) == 0
+    _waited_once(project, lines, "gcloud artifacts repositories")
+    assert ("registry binding", _QUALIFICATION, "roles/artifactregistry.writer") in project.writes
+
+
+def test_the_nodes_binding_waits_after_the_identity_binding_on_the_registry() -> None:
+    project = _qualified_project()
+    project.registry_policy["bindings"] = []
+    _refuse_once(project, "_bind_registry", lambda arguments: f"--member={_NODES}" in arguments)
+    lines: list[str] = []
+    assert _setup(project, lines, qualification=True, budget=None) == 0
+    _waited_once(project, lines, "gcloud artifacts repositories")
+    assert ("registry binding", _NODES, "roles/artifactregistry.reader") in project.writes
+
+
+def test_the_provider_of_a_new_pool_waits_until_the_pool_is_found() -> None:
+    project = _qualified_project()
+    project.pool = None
+    project.providers = {}
+    _refuse_once(project, "_providers", lambda arguments: arguments[3] == "create-oidc")
+    lines: list[str] = []
+    assert _setup(project, lines, qualification=True, budget=None) == 0
+    _waited_once(project, lines, "gcloud iam workload-identity-pools")
+    assert "heartwood-qualification" in project.providers
+
+
+def test_the_qualification_role_waits_after_its_provider_was_created() -> None:
+    project = _qualified_project()
+    project.providers = {}
+    del project.roles["heartwoodQualification"]
+    _refuse_once(project, "_set_role", lambda _arguments: True)
+    lines: list[str] = []
+    assert _setup(project, lines, qualification=True, budget=None) == 0
+    _waited_once(project, lines, "gcloud iam roles")
+    assert "heartwoodQualification" in project.roles
+
+
+def test_the_grant_of_a_new_qualification_role_waits_until_the_role_is_found() -> None:
+    project = _qualified_project()
+    role = f"projects/{_PROJECT}/roles/heartwoodQualification"
+    del project.roles["heartwoodQualification"]
+    assert project.policy is not None
+    project.policy["bindings"] = [
+        binding for binding in project.policy["bindings"] if binding["role"] != role
+    ]
+    _refuse_once(project, "_bind_project", lambda _arguments: True)
+    lines: list[str] = []
+    assert _setup(project, lines, qualification=True, budget=None) == 0
+    _waited_once(project, lines, "gcloud projects add-iam-policy-binding")
+    assert role in _granted(project, _QUALIFICATION)

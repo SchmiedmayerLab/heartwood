@@ -9,40 +9,22 @@
 from __future__ import annotations
 
 import argparse
-import importlib.util
+import importlib
 import json
 import secrets
 import subprocess
-import sys
 from decimal import Decimal
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 
 import pytest
 import yaml
 
-_TOOLS = Path(__file__).resolve().parents[2] / "tools"
+publishing = importlib.import_module("publish_images")
+qualifier = importlib.import_module("qualify_managed_route")
+
 _CHART = Path(__file__).resolve().parents[2] / "chart" / "heartwood-platform"
 _KEY = f"route-test-{secrets.token_hex(12)}"
-
-
-def _load() -> ModuleType:
-    specification = importlib.util.spec_from_file_location(
-        "qualify_managed_route", _TOOLS / "qualify_managed_route.py"
-    )
-    assert specification is not None
-    assert specification.loader is not None
-    module = importlib.util.module_from_spec(specification)
-    # Dataclasses look up their module by name.
-    sys.modules[specification.name] = module
-    specification.loader.exec_module(module)
-    return module
-
-
-qualifier = _load()
-# Loading the tool makes its sibling modules importable.
-publishing = sys.modules["publish_images"]
 
 
 def _route(**changes: Any) -> Any:  # noqa: ANN401
@@ -240,14 +222,17 @@ def test_the_record_names_the_deployed_images() -> None:
     assert qualifier.deployed_images(values) == {
         "control.modelRoute.binaries": "[]",
         "control.worker.image": "registry.test/worker@sha256:" + "2" * 64,
+        "deployment.commit": "",
         "images.funnel": "f",
         "images.litellm": "registry.test/litellm@sha256:" + "1" * 64,
         "sessions.stagingImages": "[]",
     }
     values["sessions"] = {"stagingImages": ["registry.test/worker@sha256:" + "2" * 64]}
     values["control"]["modelRoute"] = {"binaries": ["/opt/heartwood/bin/python"]}
+    values["deployment"] = {"commit": "3" * 40}
     images = qualifier.deployed_images(values)
     assert json.loads(images["sessions.stagingImages"]) == values["sessions"]["stagingImages"]
+    assert images["deployment.commit"] == "3" * 40
     assert json.loads(images["control.modelRoute.binaries"]) == ["/opt/heartwood/bin/python"]
 
 
@@ -513,6 +498,7 @@ def _installed_from(published: dict[str, Any]) -> dict[str, Any]:
             "modelRoute": {"binaries": [published["worker_interpreter"]]},
         },
         "sessions": {"stagingImages": [pins["control.worker.image"]]},
+        "deployment": {"commit": pins["deployment.commit"]},
     }
 
 
@@ -528,6 +514,8 @@ def _installed_from(published: dict[str, Any]) -> dict[str, Any]:
         "other-interpreter",
         "openshell-repository",
         "unpinned-image",
+        "other-deployment-commit",
+        "no-deployment-commit",
     ],
 )
 def test_the_build_record_is_written_only_for_the_verified_published_images(
@@ -554,6 +542,10 @@ def test_the_build_record_is_written_only_for_the_verified_published_images(
         installed["images"]["keycloak"] = "registry.test/keycloak@sha256:" + "f" * 64
     elif change == "other-interpreter":
         installed["control"]["modelRoute"]["binaries"] = ["/usr/bin/python3"]
+    elif change == "other-deployment-commit":
+        installed["deployment"]["commit"] = "f" * 40
+    elif change == "no-deployment-commit":
+        del installed["deployment"]
     attested: list[tuple[str, ...]] = []
     monkeypatch.setattr(qualifier, "_clean_checkout", lambda: commit)
     monkeypatch.setattr(qualifier, "verify_attestation", lambda *args: attested.append(args))

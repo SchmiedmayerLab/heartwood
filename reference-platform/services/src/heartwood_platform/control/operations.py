@@ -45,7 +45,12 @@ from heartwood_platform.control.invitations import (
     OpenInvitation,
 )
 from heartwood_platform.control.journal import Channel, Journal, Outcome
-from heartwood_platform.control.launch import LaunchService, NoSessionError
+from heartwood_platform.control.keycloak import failure
+from heartwood_platform.control.launch import (
+    LaunchService,
+    NoSessionError,
+    PlatformUpdatingError,
+)
 from heartwood_platform.control.litellm import InferenceGatewayError
 from heartwood_platform.control.openshell import ProviderError
 from heartwood_platform.control.proposals import (
@@ -374,6 +379,7 @@ class Operations:
         recent_sign_in: timedelta = timedelta(minutes=15),
         *,
         configured_projects: frozenset[str],
+        project_created: Callable[[str], object] | None = None,
     ) -> None:
         """Apply operations to the registry, the ledger and the sessions of ``launches``.
 
@@ -381,6 +387,9 @@ class Operations:
         ``recent_sign_in`` bounds how long before a decision on a request or a change that
         only the administrator role allows the person last entered their password.
         ``configured_projects`` reserves the chart's identifiers for projects it provisions.
+        ``project_created`` runs after a ``project.create`` is applied, such as the creation
+        of the project's client scope; a failure is logged, and the project's first launch
+        does it again.
         """
         self._registry = registry
         self._journal = journal
@@ -391,6 +400,7 @@ class Operations:
         self.invitations = invitations
         self._recent_sign_in = recent_sign_in
         self._configured_projects = configured_projects
+        self._project_created = project_created
 
     def require_recent_sign_in(self, caller: Researcher | ConsoleUser) -> None:
         """Refuse a console caller whose last password entry is older than the bound.
@@ -567,6 +577,17 @@ class Operations:
         if refusal is not None:
             raise refusal
         assert target is not None
+        if isinstance(operation, CreateProject) and self._project_created is not None:
+            try:
+                self._project_created(operation.project)
+            # The project exists, so the answer stays applied whatever this raises.
+            except Exception as error:
+                _LOGGER.warning(
+                    "the setup of the created project %s failed and is repeated at its first"
+                    " launch: %s",
+                    operation.project,
+                    failure(error),
+                )
         if not acting:
             return Result(sequence, details=details)
 
@@ -895,6 +916,9 @@ class Operations:
         except NotAMemberError:
             complete("refused", "not a member of the project")
             raise OperationRefusedError(403, "not a member of the project") from None
+        except PlatformUpdatingError as error:
+            complete("refused", str(error))
+            raise OperationRefusedError(503, str(error)) from None
         except BaseException:
             complete("failed")
             raise

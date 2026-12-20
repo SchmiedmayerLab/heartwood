@@ -21,6 +21,7 @@ __pycache__/
 build/
 dist/
 dist-console/
+dist-keycloak-theme/
 site/
 
 # Virtual environments

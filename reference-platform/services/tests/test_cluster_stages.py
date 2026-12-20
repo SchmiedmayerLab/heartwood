@@ -57,7 +57,7 @@ def test_the_other_stages_run_the_tests_of_the_workflow() -> None:
     assert [arguments[0] for arguments in gateways] == environment["GATEWAYS_TESTS"].split()
     assert gateways[-1][1:] == ["--deselect", batch.removeprefix("../")]
     assert _arguments("identity-provider") == [["../tests/cluster/test_identity_provider.py"]]
-    assert _arguments("suspend") == [[environment["SUSPEND_TESTS"].strip()]]
+    assert _arguments("suspend") == [[test] for test in environment["SUSPEND_TESTS"].split()]
     # The workflow runs the two phases of the restore test around its copy of the state.
     restore = environment["RESTORE_TESTS"].strip()
     workflow = _WORKFLOW.read_text(encoding="utf-8")

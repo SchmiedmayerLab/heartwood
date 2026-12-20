@@ -11,14 +11,21 @@ that reaches it as ConnectionNotEstablishedError, which LiteLLM's AsyncHTTPHandl
 retry and which is no timeout. The proxy's start check, with LiteLLM's own provider and
 Vertex AI route resolution, must accept the measured models and refuse the others. Chat
 completions must stay on LiteLLM's Python path, which the patched transport serves: every
-rule of LiteLLM's Rust bridge catalog for them must be Python only.
+rule of LiteLLM's Rust bridge catalog for them must be Python only. A backend that accepts
+the connection at once but answers, or sends the chunks of a stream, only after longer than
+the bound must still complete the call: the bound ends no read.
 """
 
 import asyncio
+import json
 import os
+import socket
+import time
 
 import aiohttp
 import httpx
+import litellm
+from aiohttp import web
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.llms.custom_httpx import aiohttp_transport
 from litellm.llms.custom_httpx.heartwood_model_connections import (
@@ -81,6 +88,79 @@ async def _check() -> None:
     assert not issubclass(ConnectionNotEstablishedError, retried_or_timeout)
 
 
+# The connect bound and the delay of every answer of the slow backend, which exceeds it.
+_SLOW_BOUND = 1.0
+_SLOW_DELAY = 2.0
+
+
+def _completion(chunk: bool) -> dict[str, object]:
+    choice: dict[str, object] = {"index": 0, "finish_reason": "stop"}
+    choice["delta" if chunk else "message"] = {"role": "assistant", "content": "slow"}
+    return {
+        "id": "slow",
+        "object": "chat.completion.chunk" if chunk else "chat.completion",
+        "created": 0,
+        "model": "slow",
+        "choices": [choice],
+    }
+
+
+async def _slow_completions(request: web.Request) -> web.StreamResponse:
+    """Answer a chat completion only after the delay; in a stream, send each chunk after it."""
+    if not (await request.json()).get("stream"):
+        await asyncio.sleep(_SLOW_DELAY)
+        return web.json_response(_completion(chunk=False))
+    response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+    await response.prepare(request)
+    for data in (json.dumps(_completion(chunk=True)), "[DONE]"):
+        await asyncio.sleep(_SLOW_DELAY)
+        await response.write(f"data: {data}\n\n".encode())
+    await response.write_eof()
+    return response
+
+
+async def _check_slow_backend() -> None:
+    os.environ[CONNECT_TIMEOUT_VARIABLE] = str(_SLOW_BOUND)
+    bounds: list[float] = []
+    original = aiohttp_transport.bounded_connect
+
+    def recorded(requested: float | None) -> float:
+        bounds.append(original(requested))
+        return bounds[-1]
+
+    aiohttp_transport.bounded_connect = recorded  # type: ignore[assignment]
+    application = web.Application()
+    application.router.add_post("/v1/chat/completions", _slow_completions)
+    runner = web.AppRunner(application)
+    try:
+        await runner.setup()
+        listener = socket.create_server(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        await web.SockSite(runner, listener).start()
+        arguments: dict[str, object] = {
+            "model": "openai/slow",
+            "api_base": f"http://127.0.0.1:{port}/v1",
+            "api_key": "synthetic",
+            "messages": [{"role": "user", "content": "Answer slowly."}],
+            "timeout": 60,
+            "max_retries": 0,
+        }
+        started = time.monotonic()
+        response = await litellm.acompletion(**arguments)
+        assert response.choices[0].message.content == "slow", response
+        assert time.monotonic() - started >= _SLOW_DELAY
+        started = time.monotonic()
+        stream = await litellm.acompletion(**arguments, stream=True)
+        content = "".join([chunk.choices[0].delta.content or "" async for chunk in stream])
+        assert content == "slow", content
+        assert time.monotonic() - started >= 2 * _SLOW_DELAY
+    finally:
+        aiohttp_transport.bounded_connect = original  # type: ignore[assignment]
+        await runner.cleanup()
+    # Both calls went through the patched transport, each with the bound as its connect limit.
+    assert bounds == [_SLOW_BOUND, _SLOW_BOUND], bounds
+
+
 def _check_models() -> None:
     def provider(parameters: object) -> str:
         assert isinstance(parameters, dict)
@@ -107,6 +187,7 @@ def _check_python_path() -> None:
 
 if __name__ == "__main__":
     asyncio.run(_check())
+    asyncio.run(_check_slow_backend())
     _check_models()
     _check_python_path()
     print("The connect bound of the proxy's aiohttp transport is in place.")

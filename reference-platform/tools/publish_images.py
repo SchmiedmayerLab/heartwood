@@ -8,18 +8,20 @@
 
 ``build`` builds the worker, runtime and hosted gateway images with
 ``images/worker/build-candidate-images.sh``, packages the sandbox gateway image from a
-verified gateway build, and builds the platform services, Funnel and LiteLLM images, each as
-``heartwood-<name>:publish``.
+verified gateway build, and builds the platform services, Funnel, LiteLLM and deployment
+images, each as ``heartwood-<name>:publish``. The deployment image runs the rollout of
+the commit's chart in a cluster; no chart value names it.
 It needs no registry credential.
 ``push`` pushes each image to ``REGISTRY/heartwood-<name>:sha-<commit>``, refuses to
 replace a tag that already exists, and writes a record with the digest of each push.
 ``values`` verifies the attestations of a record and of each image in it with
-``gh attestation verify`` and writes chart values that pin the images by digest.
+``gh attestation verify`` and writes chart values that pin the images by digest and name
+the commit in ``deployment.commit``, which the console reports.
 
 A record of images published from main has no ``source_ref`` field. A record of images
 published from another branch names that branch's ref in ``source_ref``. ``push`` and
-``values`` take the ref with ``--source-ref``, which defaults to main, and ``values`` and
-``read_record`` accept a record only from the ref they are given.
+``values`` take the ref with ``--source-ref``, which defaults to main, and ``values``,
+``read_record`` and ``parse_record`` accept a record only from the ref they are given.
 
 Usage: publish_images.py build --commit COMMIT --wheels DIRECTORY
            --gateway-artifacts DIRECTORY --output BUILD
@@ -41,10 +43,15 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-ROOT = Path(__file__).resolve().parents[2]
+# The repository root. A copy of this file outside the repository, such as the one that the
+# deployment function carries for the checks of a record, lies less deep and builds nothing.
+_PATH = Path(__file__).resolve()
+ROOT = _PATH.parents[2] if len(_PATH.parents) > 2 else _PATH.parent
 VALUES = ROOT / "reference-platform/chart/heartwood-platform/values-published.yaml"
 WORKFLOW = ".github/workflows/native-qualification.yml"
 MAIN = "refs/heads/main"
+# The image of the rollout Job, which runs outside the chart's release.
+DEPLOYMENT = "deployment"
 IMAGES = (
     "worker",
     "runtime",
@@ -53,6 +60,7 @@ IMAGES = (
     "platform-services",
     "funnel",
     "litellm",
+    DEPLOYMENT,
 )
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
@@ -170,6 +178,17 @@ def build_images(wheels: Path, artifacts: Path, commit: str, work: Path) -> None
             "--tag",
             "heartwood-litellm:publish",
             str(ROOT / "reference-platform/images/litellm"),
+        ]
+    )
+    _run(
+        [
+            "docker",
+            "build",
+            "--file",
+            str(ROOT / "reference-platform/images/deployment/Dockerfile"),
+            "--tag",
+            "heartwood-deployment:publish",
+            str(ROOT),
         ]
     )
 
@@ -297,8 +316,13 @@ def read_record(path: Path, ref: str = MAIN) -> dict[str, Any]:
     A record from main has no source_ref field, so a record from another branch is
     accepted only by a call that names that branch.
     """
+    return parse_record(path.read_text(encoding="utf-8"), ref)
+
+
+def parse_record(text: str | bytes, ref: str = MAIN) -> dict[str, Any]:
+    """Check the text of a record as read_record checks a record file, and return the record."""
     ref = source_ref(ref)
-    record = json.loads(path.read_text(encoding="utf-8"))
+    record = json.loads(text)
     required = {"commit", "images", "worker_interpreter"}
     if not isinstance(record, dict) or not required <= set(record) <= {*required, "source_ref"}:
         raise RecordError(
@@ -355,7 +379,11 @@ def verify_attestation(subject: str, repository: str, commit: str, ref: str) -> 
 
 
 def chart_pins(record: dict[str, Any]) -> dict[str, str]:
-    """Return the chart value of each image of a record, by the value's dotted name."""
+    """Return each chart value that a record sets, by the value's dotted name.
+
+    The values pin each image of the chart by digest and name the record's commit in
+    deployment.commit.
+    """
     pinned = {
         name: f"{image['repository']}@{image['digest']}" for name, image in record["images"].items()
     }
@@ -367,11 +395,12 @@ def chart_pins(record: dict[str, Any]) -> dict[str, str]:
         "images.funnel": pinned["funnel"],
         "images.litellm": pinned["litellm"],
         "control.worker.image": pinned["worker"],
+        "deployment.commit": record["commit"],
     }
 
 
 def values(record: dict[str, Any]) -> str:
-    """Return chart values that pin every image of a record by digest."""
+    """Return chart values that pin every image of a record by digest and name its commit."""
     pins = chart_pins(record)
     header = _HEADER.format(commit=record["commit"])
     if "source_ref" in record:
@@ -393,6 +422,9 @@ def values(record: dict[str, Any]) -> str:
             "sessions:",
             "  stagingImages:",
             f"    - {pins['control.worker.image']}",
+            "deployment:",
+            # Quoted, because a commit of digits alone would be read as a number.
+            f"  commit: {json.dumps(pins['deployment.commit'])}",
             "",
         ]
     )

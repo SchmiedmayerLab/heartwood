@@ -40,7 +40,10 @@ images:
 storageClassName: ""
 
 # Synthetic projects of the registry. Each project gets an object store bucket and a
-# Keycloak client scope project-<id> that the command line client can request.
+# Keycloak client scope project-<id> that the command line client can request. The realm
+# import creates the scopes at the first installation, and the control service creates
+# the scope of every project of its registry, which takes an entry added later only with
+# control.registryMode values.
 # members lists the Keycloak subject identifiers of the researchers of a project, and
 # owners those of its owners.
 # datasets lists the project's synthetic or open datasets in the data catalog. Each file
@@ -216,6 +219,16 @@ console:
       memory: 128Mi
     limits:
       memory: 256Mi
+
+# What the console reports about the installation at GET /api/deployment, without a
+# sign-in.
+deployment:
+  # The commit whose published images the installation runs.
+  # reference-platform/tools/publish_images.py values writes it next to the image pins.
+  commit: ""
+  # The console shows that the installation is a development preview, for an
+  # installation that follows a branch and holds synthetic and open data.
+  preview: false
 
 # Synthetic prices of the control service's estimates, for development and tests.
 # They are not the prices of any provider.

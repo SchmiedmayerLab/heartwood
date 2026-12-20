@@ -384,3 +384,56 @@ run "dns_name_with_trailing_dot" {
 
   expect_failures = [var.dns_name]
 }
+
+run "control_plane_access" {
+  command = plan
+
+  assert {
+    condition = (
+      google_container_cluster.platform.master_authorized_networks_config[0].gcp_public_cidrs_access_enabled == false
+      && length(google_container_cluster.platform.master_authorized_networks_config[0].cidr_blocks) == 0
+    )
+    error_message = "Without an allowlist, the address of the Kubernetes API must accept no range, also none of Google Cloud."
+  }
+
+  assert {
+    condition     = google_container_cluster.platform.control_plane_endpoints_config[0].dns_endpoint_config[0].allow_external_traffic
+    error_message = "The DNS-based endpoint must accept requests that IAM authorizes."
+  }
+}
+
+run "control_plane_allowlist" {
+  command = plan
+
+  variables {
+    control_plane_allowlist = ["203.0.113.0/24", "198.51.100.7/32"]
+  }
+
+  assert {
+    condition = (
+      toset([for block in google_container_cluster.platform.master_authorized_networks_config[0].cidr_blocks : block.cidr_block])
+      == toset(["203.0.113.0/24", "198.51.100.7/32"])
+    )
+    error_message = "The address of the Kubernetes API must accept exactly the ranges of the allowlist."
+  }
+}
+
+run "control_plane_allowlist_without_prefix" {
+  command = plan
+
+  variables {
+    control_plane_allowlist = ["203.0.113.7"]
+  }
+
+  expect_failures = [var.control_plane_allowlist]
+}
+
+run "control_plane_allowlist_ipv6" {
+  command = plan
+
+  variables {
+    control_plane_allowlist = ["2001:db8::/32"]
+  }
+
+  expect_failures = [var.control_plane_allowlist]
+}

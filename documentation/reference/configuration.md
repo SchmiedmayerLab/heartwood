@@ -292,11 +292,12 @@ An optional `[worker.project_data]` table declares a read-only volume of the pro
 
 ```toml
 [worker.project_data]
-claim_name = "hw-project-data-0123456789abcdef"
+claim_name = "hw-project-volume-0123456789abcdef"
 claim_uid = "6f1b8c2e-4d3a-4b5c-9e8f-0a1b2c3d4e5f"
 project = "demo"
 content_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 mount_path = "/data"
+sub_path = "data"
 ```
 
 | Key | Requirement |
@@ -306,6 +307,7 @@ mount_path = "/data"
 | `project` | The platform project the claim belongs to, which its label `heartwood.platform/project` names |
 | `content_sha256` | Digest of the claim's content, which its annotation `heartwood.platform/content-sha256` names |
 | `mount_path` | Normalized path at which the worker reads the data: `/data`, an empty directory in the worker image, or a path below it, so the volume never shadows part of the image |
+| `sub_path` | Optional directory directly below the volume's root that the worker sees at `mount_path`: a lowercase name of at most 63 letters, digits, `_` and `-` that starts with a letter or digit. Entries that the volume's file system keeps at its root, such as `lost+found`, then stay out of the mount. Without it, the worker sees the volume's root |
 
 The driver configuration attaches the claim read-only on the volume and on the mount, and [admission](../architecture/system.md#kubernetes-worker-admission) refuses a worker whose volume differs from the declaration.
 The policy file must list `mount_path` under `filesystem.read_only`, and no entry under `filesystem.read_write` may be `mount_path` or a path above it.

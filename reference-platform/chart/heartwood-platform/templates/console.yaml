@@ -16,7 +16,8 @@ and no role.
 {{- $keycloak := dict "url" "https://keycloak:8443" "issuer" (include "heartwood.issuer" .) "realm" "heartwood" "client_id" "heartwood-console" "client_secret_file" "/etc/heartwood-console/keycloak/client-secret" "command_line_client" "heartwood-cli" -}}
 {{- $control := dict "url" "https://heartwood-control:8443" "audience" "heartwood-control" -}}
 {{- $tls := dict "certificate_file" "/etc/heartwood-console/tls/tls.crt" "key_file" "/etc/heartwood-console/tls/tls.key" -}}
-{{- $configuration := dict "origin" (printf "https://%s" (include "heartwood.consoleHost" .)) "keycloak" $keycloak "control" $control "ca_file" "/etc/heartwood-console/platform-ca/ca.crt" "tls" $tls "static_directory" "/opt/heartwood-platform/console" -}}
+{{- $deployment := dict "commit" .Values.deployment.commit "preview" .Values.deployment.preview -}}
+{{- $configuration := dict "origin" (printf "https://%s" (include "heartwood.consoleHost" .)) "keycloak" $keycloak "control" $control "ca_file" "/etc/heartwood-console/platform-ca/ca.crt" "tls" $tls "static_directory" "/opt/heartwood-platform/console" "deployment" $deployment -}}
 {{- /* A fresh sign-in's max_age, the control service's recent sign-in bound, which Keycloak forwards to the identity provider; it refuses an answer whose auth_time is older. */ -}}
 {{- if .Values.keycloak.identityProvider.alias -}}
 {{- $_ := set $configuration "identity_provider" (dict "fresh_max_age" (int .Values.control.recentSignInSeconds)) -}}

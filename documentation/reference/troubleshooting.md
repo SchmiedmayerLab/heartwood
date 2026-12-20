@@ -414,6 +414,8 @@ Heartwood leaves the attempt fenced and does not record revocation, because a wo
 Stop the worker on the infrastructure it ran on, using that control plane's own tools, and continue the work in a new session.
 Pointing the manifest back at the original control plane and Docker daemon, or cluster and namespace, lets the next gateway start reconcile the attempt normally.
 With the Kubernetes driver, a changed API server address or certificate authority in `kubeconfig`, a changed `workspace`, or a namespace deleted and created again, also counts as other infrastructure.
+When the earlier infrastructure no longer exists because the platform restored the session's state from a backup into new infrastructure, the platform states that in the manifest's `[worker.control_plane_removal]` table, and the gateway records the attempt as revoked with the outcome `control-plane-removed` instead of reporting this diagnostic, as [Worker Attempt Ownership](../architecture/system.md#worker-attempt-ownership) describes.
+The statement covers only attempts prepared at or before the time its backup completed, so a later attempt on other infrastructure still reports `HW-WORKER-002`.
 
 ### `HW-WORKER-003`: Worker Revocation Was Not Observed
 
@@ -656,9 +658,9 @@ The first session read after the provider is reachable again and that interval h
 Operators check that `provider_url` is reachable from the gateway, that `ca_file` holds the authority of the provider's certificate, and that the discovery document's `issuer` equals the configured `issuer`.
 The discovery document's authorization, token and key endpoints must lie on the origin of `issuer` or of `provider_url`.
 
-### `HW-INGRESS-006`: The Platform Is Stopping This Idle Gateway
+### `HW-INGRESS-006`: The Platform Is Stopping This Gateway
 
-The platform found the gateway idle and [drained](../operate/platform-contract.md#activity-and-drain) it before stopping it, so the gateway accepts no session commands and starts no model download, local model import, bundle import or bundle export.
+The platform [drained](../operate/platform-contract.md#activity-and-drain) the gateway before stopping it, because it found the gateway idle or because it updates the platform and no work was running, so the gateway accepts no session commands and starts no model download, local model import, bundle import or bundle export.
 The command or transfer was not recorded and nothing ran.
 Send it again after the session restarts.
 If the platform does not stop the gateway, admission reopens after the manifest's `reopen_after_seconds`, and the command or transfer is accepted again.
@@ -711,6 +713,14 @@ Use a new output directory, a valid retention date on or after checkpoint creati
 Verify a restored bundle with the active deployment profile or an independently retained public key before relying on it.
 
 See [Audit Checkpoints and Retention](../operate/audit-checkpoints.md) for the complete workflow and the limits of the signed retention declaration.
+
+## Reference Platform Control Service Stays Unready
+
+On the Kubernetes reference platform, the control service answers `/healthz` with HTTP 503 and `{"status": "starting"}` until its writes into Keycloak at the start succeed: the redirect URIs of the console client and the project clients and the client scopes of the registry's projects, as the section Keycloak Realm of `reference-platform/README.md` describes.
+Its log names the failure, such as `HTTPStatusError 401`, `HTTPStatusError 403` or a `LookupError` with the missing client, and the service tries again within 30 seconds.
+Check that the Secret `heartwood-control-keycloak` holds the secret of the client `heartwood-control`, that the client's service account holds the role `manage-clients` of `realm-management`, and that the clients `heartwood-console` and `heartwood-cli` exist in the realm `heartwood`.
+A fix in Keycloak or in the Secret takes effect at the next attempt.
+When the fix is a new release of the chart, delete the pod `heartwood-control-0` after the upgrade if it stays unready, because a StatefulSet does not replace a pod of the earlier revision that never became ready.
 
 ## Collect Safe Diagnostics
 

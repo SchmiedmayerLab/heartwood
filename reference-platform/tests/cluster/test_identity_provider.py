@@ -73,7 +73,7 @@ class Provider:
 class Institution:
     """The synthetic institution's accounts: user name to password."""
 
-    passwords: dict[str, str] = field(default_factory=dict)
+    passwords: dict[str, str] = field(default_factory=dict, repr=False)
 
 
 def _realm_file(cluster: Cluster) -> dict[str, Any]:
@@ -331,7 +331,8 @@ class SignIn:
     """A browser's sign-in at the console client: where it went and the client's tokens."""
 
     browsed: Browsed
-    tokens: dict[str, Any] | None
+    # Tokens stay out of the representation, which pytest prints with a failed assertion.
+    tokens: dict[str, Any] | None = field(repr=False)
     jar: str
 
 
@@ -457,7 +458,8 @@ def test_the_provider_grants_the_role_and_releases_the_address(
         found = claims(token)
         assert found["iss"] == provider.issuer
         assert found["provider_email"] == f"{name}@{DOMAIN}"
-        assert (ROLE in _roles(token)) is holds, name
+        roles = _roles(token)
+        assert (ROLE in roles) is holds, name
         # The control service acts on the role: the journal is for administrators alone.
         journal = request(cluster, pod, "GET", f"{CONTROL}/v1/journal", token)[0]
         assert journal == (200 if holds else 403), name
@@ -471,7 +473,8 @@ def test_a_former_group_member_loses_the_role_at_the_next_sign_in(
     administrator: Callable[[], str],
 ) -> None:
     token = _signed_in_token(cluster, pod, provider, institution, "group-admin")
-    assert ROLE in _roles(token)
+    roles = _roles(token)
+    assert ROLE in roles
     users = f"{KEYCLOAK}/admin/realms/{INSTITUTION}/users"
     status, found = request(
         cluster, pod, "GET", f"{users}?username=group-admin&exact=true", administrator()
@@ -488,8 +491,10 @@ def test_a_former_group_member_loses_the_role_at_the_next_sign_in(
     assert status == 204, answer
     try:
         later = _signed_in_token(cluster, pod, provider, institution, "group-admin")
-        assert ROLE not in _roles(later)
-        assert request(cluster, pod, "GET", f"{CONTROL}/v1/journal", later)[0] == 403
+        holds = ROLE in _roles(later)
+        assert not holds, "the token after the removal from the group names the role"
+        journal = request(cluster, pod, "GET", f"{CONTROL}/v1/journal", later)[0]
+        assert journal == 403
     finally:
         status, answer = request(cluster, pod, "PUT", membership, administrator())
         assert status == 204, answer
@@ -504,7 +509,8 @@ def test_a_person_without_a_project_sees_none_and_holds_no_role(
     assert answer["projects"] == []
     status, answer = request(cluster, pod, "GET", f"{CONTROL}/v1/requests", token)
     assert (status, answer) == (200, {"requests": []})
-    assert request(cluster, pod, "GET", f"{CONTROL}/v1/journal", token)[0] == 403
+    journal = request(cluster, pod, "GET", f"{CONTROL}/v1/journal", token)[0]
+    assert journal == 403
 
 
 @pytest.mark.parametrize(
@@ -638,7 +644,8 @@ def test_an_answer_without_an_authentication_time_is_refused(
     finally:
         status, answer = request(cluster, pod, "PUT", default, administrator())
         assert status == 204, answer
-    assert refused.tokens is None
+    issued = refused.tokens is not None
+    assert not issued, "the refused sign-in issued tokens"
     assert refused.browsed.visited[-1][1].endswith(
         f"/realms/heartwood/broker/{provider.alias}/endpoint"
     )
@@ -710,8 +717,10 @@ def test_a_device_sign_in_goes_through_the_provider(
     )
     assert status == 200, tokens.get("error")
     token = _control_token(cluster, pod, tokens["access_token"])
-    assert claims(token)["provider_email"] == f"institution-admin@{DOMAIN}"
-    assert ROLE in _roles(token)
+    email = claims(token)["provider_email"]
+    assert email == f"institution-admin@{DOMAIN}"
+    roles = _roles(token)
+    assert ROLE in roles
 
 
 def test_the_route_serves_the_broker_paths_of_a_sign_in(

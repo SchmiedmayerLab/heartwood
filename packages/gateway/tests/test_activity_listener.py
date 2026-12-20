@@ -33,7 +33,11 @@ from heartwood.schemas import PolicyProfile
 from heartwood.schemas.gateway_activity import GatewayActivity, GatewayDrainResult
 from packages.gateway.tests.activity_certificates import Credentials, activity_credentials
 
-_DRAIN = {"schema_version": "heartwood.gateway-drain-request.v1", "idle_limit_seconds": 60}
+_DRAIN = {
+    "schema_version": "heartwood.gateway-drain-request.v1",
+    "purpose": "idle",
+    "idle_limit_seconds": 60,
+}
 
 
 @pytest.fixture
@@ -74,6 +78,10 @@ def test_the_configured_client_reads_activity_and_drains(
         invalid = client.post(
             f"{listener}/platform/drain", json={**_DRAIN, "idle_limit_seconds": 0}
         )
+        update = client.post(
+            f"{listener}/platform/drain",
+            json={"schema_version": _DRAIN["schema_version"], "purpose": "update"},
+        )
         malformed = client.post(f"{listener}/platform/drain", content=b"{not json")
         oversized = client.post(f"{listener}/platform/drain", content=b"{" * 8192)
         wrong_method = client.get(f"{listener}/platform/drain")
@@ -85,6 +93,7 @@ def test_the_configured_client_reads_activity_and_drains(
     result = GatewayDrainResult.model_validate(drain.json())
     assert result.status == "drained"
     assert (invalid.status_code, malformed.status_code, oversized.status_code) == (422, 400, 413)
+    assert GatewayDrainResult.model_validate(update.json()).status == "drained"
     assert (wrong_method.status_code, unknown.status_code) == (405, 404)
 
 

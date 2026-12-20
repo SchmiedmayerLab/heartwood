@@ -504,11 +504,14 @@ Otherwise `idle_seconds` is the time since the latest of the gateway's start, th
 The gateway measures the time itself, so the platform's clock does not affect it.
 The report contains counts, ages and times only, and no session identifier, conversation content, file name, token or project data.
 
-`POST /platform/drain` takes `heartwood.gateway-drain-request.v1` with the project's idle limit and, optionally, its review limit:
+`POST /platform/drain` takes `heartwood.gateway-drain-request.v1`.
+Its `purpose` is `idle` or `update`.
+An `idle` request carries the project's idle limit and, optionally, its review limit:
 
 ```json
 {
   "schema_version": "heartwood.gateway-drain-request.v1",
+  "purpose": "idle",
   "idle_limit_seconds": 3600,
   "review_limit_seconds": 86400
 }
@@ -522,11 +525,16 @@ Other gateway calls, such as settings changes and audit checkpoints, are not sig
 Open reviews older than the review limit do not count, so a gateway whose only activity is such reviews drains; the reviews stay in the session journal for the next launch.
 Without a review limit, every open review keeps the gateway busy.
 
+An `update` request, `{"schema_version": "heartwood.gateway-drain-request.v1", "purpose": "update"}`, carries no limit and is for a platform that stops its gateways before an update.
+Only work that a stop would end keeps the gateway busy: `command`, `agent-turn`, `outside-operation` for an operation that is `submitting`, and `model-transfer`.
+Open reviews, outside operations with an `unknown` outcome, open event streams and recent activity do not count, because the reviews and the operations stay in the session journal for the next launch.
+A request without a purpose, with a limit for `update`, or without an idle limit for `idle` receives `422`.
+
 The check and the close are one step under the gateway's command admission:
 
 - A command in progress makes the answer `busy` with `command`.
 - A command that arrives while the check runs waits for the answer; after `busy` it runs, after `drained` it is refused with `HW-INGRESS-006`.
-- A command that finished before the check counts as activity, so a drain with an idle limit answers `busy` with `recent-activity`.
+- A command that finished before the check counts as activity, so an `idle` drain answers `busy` with `recent-activity`.
 - Drains run one at a time; a second drain waits for the first answer and then checks again.
 - A check that fails, for example on a session journal that cannot be read, leaves admission open, and both calls answer `500`, so the platform treats the activity as unknown.
 
@@ -786,7 +794,7 @@ Both sides must preserve these properties:
 
 ## Versioning
 
-The contract bundle follows [Semantic Versioning 2.0.0](https://semver.org/) independently of the application; this release's bundle is `0.3.0`, recorded as `contract_version` in `contract.json`.
+The contract bundle follows [Semantic Versioning 2.0.0](https://semver.org/) independently of the application; this release's bundle is `0.4.0`, recorded as `contract_version` in `contract.json`.
 
 - Compatibility covers message structure, validation rules and documented behavior.
 - Before `1.0.0`, any version may break compatibility; from `1.0.0`, incompatible changes increment the major version.

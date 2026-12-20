@@ -19,16 +19,18 @@ HEARTWOOD_TURN_SECONDS set how long; by default 360 and 840 seconds, several idl
 limits. Both start together, so the two checks overlap, and the turn outlasts the idle
 stop of the first researcher's gateway after its streams close.
 
-In project other, a stop while the job service holds an approved submission leaves the
-outside operation submitting. The test freezes the project's Funnel server and then the
-job service from the kind node with SIGSTOP, so the submission waits at a known point,
-and checks that the next launch records the operation as unknown before the next command
-reaches the worker. That test runs only on kind: it signals the processes from the node,
-which a kind node offers as a Docker container. On a managed cluster that would take a
-privileged pod, a debug container on the node or a login to the node, which the tests of a
-deployed platform do not use. Blocking the traffic with a NetworkPolicy would let the job
-service's request time out instead of holding it, and the Kubernetes API has no pause of a
-process.
+In project other, a gateway pod that fails while the job service holds an approved
+submission leaves the outside operation submitting. The test freezes the project's Funnel
+server and then the job service from the kind node with SIGSTOP, so the submission waits
+at a known point, deletes the gateway pod without a grace period, and checks that the next
+launch records the operation as unknown before the next command reaches the worker. A
+stop would not leave it submitting: within its grace period the gateway waits out its
+bound on the job service's answer and records the outcome as unknown itself. That test
+runs only on kind: it signals the processes from the node, which a kind node offers as a
+Docker container. On a managed cluster that would take a privileged pod, a debug
+container on the node or a login to the node, which the tests of a deployed platform do
+not use. Blocking the traffic with a NetworkPolicy would let the job service's request
+time out instead of holding it, and the Kubernetes API has no pause of a process.
 """
 
 from __future__ import annotations
@@ -81,6 +83,8 @@ _BRIEF_MAXIMUM_SECONDS = 420
 _BRIEF_NOTICE_SECONDS = 300
 _DRAIN_GRACE_SECONDS = 60
 _SWEEP_SECONDS = 10
+# How often a launch is repeated while a gateway that keeps only an old review starts.
+_RELAUNCH_SECONDS = 30
 
 
 def _command_script(seconds: int) -> str:
@@ -379,6 +383,39 @@ def test_a_long_agent_turn_without_browser_traffic_is_not_stopped(
     record_property("monotonic_seconds", observed)
 
 
+@contextmanager
+def _launching(gateway: Gateway) -> Iterator[None]:
+    """Launch the gateway again every 30 seconds while the block runs.
+
+    A launch keeps a gateway from an idle or review-limit stop for the idle limit,
+    counted from the launch's answer. The repeated launches keep that hold while a slower
+    cluster takes most of the limit to start the pod and sign the researcher in.
+    """
+    done = threading.Event()
+    answers: list[tuple[int, Any]] = []
+
+    def repeat() -> None:
+        while not done.wait(_RELAUNCH_SECONDS):
+            try:
+                # The repeats begin once a pod exists. That can still be the previous,
+                # terminating pod; a review that its removal makes stale is repeated.
+                if gateway.pod_object() is not None:
+                    answers.append(gateway.launch())
+            # Recorded, because an exception in this thread would not fail the test.
+            except Exception as error:
+                answers.append((0, f"{type(error).__name__}: {error}"))
+
+    thread = threading.Thread(target=repeat)
+    thread.start()
+    try:
+        yield
+    finally:
+        done.set()
+        thread.join()
+    # A failed launch fails the test only when no later launch held the gateway again.
+    assert not answers or answers[-1][0] == 200, answers
+
+
 def test_a_gateway_whose_only_activity_is_an_old_review_stops_and_keeps_it(
     long_checks: LongChecks,
 ) -> None:
@@ -394,10 +431,11 @@ def test_a_gateway_whose_only_activity_is_an_old_review_stops_and_keeps_it(
     stopped = gateway.stopped_by_platform("review-limit", timeout=600)
     assert stopped - opened >= timedelta(seconds=_REVIEW_SECONDS)
     # The next launch shows the same review, which waits for the researcher's decision.
-    # The launch counts as activity for the idle limit of 120 seconds, which outlasts
-    # the launch and this read.
-    gateway.start()
-    assert gateway.wait(pending_group) == group
+    # The launch counts as activity for the idle limit of 120 seconds; repeated launches
+    # hold it until the review is read, however long the gateway takes to start.
+    with _launching(gateway):
+        gateway.start()
+        assert gateway.wait(pending_group) == group
 
 
 def test_the_maximum_duration_stops_a_busy_gateway_after_its_notice(
@@ -642,10 +680,17 @@ def _job_state(cluster: Cluster, project: str, operation_id: str) -> str:
     return result.stdout.strip()
 
 
-def _send(gateway: Gateway, kind: str, payload: dict[str, Any], answers: list[object]) -> None:
+# A pod deleted without a grace period closes no connection, so the held approval ends at
+# its own bound, past the job service's 30 seconds and the gateway's 60.
+_HELD_APPROVAL_SECONDS = 150
+
+
+def _send(
+    gateway: Gateway, kind: str, payload: dict[str, Any], answers: list[object], max_time: int
+) -> None:
     """Send a command and keep its outcome; a stopped gateway answers no command."""
     try:
-        gateway.command(kind, payload)
+        gateway.command(kind, payload, max_time)
         answers.append("answered")
     except AssertionError as error:
         answers.append(error)
@@ -679,7 +724,13 @@ def test_the_next_launch_reconciles_an_operation_left_submitting_before_a_new_di
         answers: list[object] = []
         approval = threading.Thread(
             target=_send,
-            args=(gateway, "approve", {"target_type": "action-set", "target_id": review}, answers),
+            args=(
+                gateway,
+                "approve",
+                {"target_type": "action-set", "target_id": review},
+                answers,
+                _HELD_APPROVAL_SECONDS,
+            ),
         )
         with ExitStack() as frozen:
             # Funnel holds the job service at its executor call, which the job service
@@ -698,8 +749,19 @@ def test_the_next_launch_reconciles_an_operation_left_submitting_before_a_new_di
             frozen.enter_context(_frozen(cluster, PLATFORM, "heartwood-jobs-0", "jobs"))
             held.close()
             stopped = gateway.uid()
-            gateway.stop()
-            approval.join(timeout=120)
+            # The pod fails as a node failure would end it, before the gateway can record
+            # an outcome; the gateway pod has no controller that would restart it.
+            deleted = cluster.kubectl(
+                "delete",
+                f"--namespace={SESSIONS}",
+                "pod",
+                gateway.name,
+                "--grace-period=0",
+                "--force",
+            )
+            assert deleted.returncode == 0, deleted.stderr
+            poll("the failed pod's removal", lambda: gateway.pod_object() is None, timeout=180)
+            approval.join(timeout=_HELD_APPROVAL_SECONDS + 60)
             assert not approval.is_alive()
             assert answers != ["answered"], "the gateway answered the held approval"
             # The next launch starts a new gateway on the session's volume while the job

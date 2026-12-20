@@ -47,6 +47,9 @@ class ProjectClients(Protocol):
     def ensure_project_client(self, project: str) -> None:
         """Create the client of a project unless it exists."""
 
+    def ensure_project_scope(self, project: str) -> object:
+        """Create the client scope of a project unless it exists, for the command line."""
+
     def add_redirect_uri(self, project: str, uri: str) -> None:
         """Register a redirect URI with the client of a project."""
 
@@ -131,6 +134,14 @@ class Launch(BaseModel):
     project_data: ProjectDataVolume | None = None
 
 
+class PlatformUpdatingError(SessionError):
+    """A command holds the platform with the update hold, and no session launches meanwhile."""
+
+    def __init__(self) -> None:
+        """Name the refusal for the researcher."""
+        super().__init__("the platform is being updated; launch the session again in a few minutes")
+
+
 class NoSessionError(Exception):
     """The researcher has not launched a session in the project."""
 
@@ -171,6 +182,7 @@ class LaunchService:
         certificates: GatewayCertificates | None = None,
         gateways: GatewayPods,
         limits: Callable[[str], SessionLimits],
+        update_hold: Callable[[], bool] = lambda: False,
     ) -> None:
         """Launch sessions of one platform; ``hosted`` renders their gateways' files.
 
@@ -186,7 +198,8 @@ class LaunchService:
         serving certificate of the gateway at each launch. A launch runs the session's
         gateway pod, Service and route through ``gateways``, and a stop deletes them.
         ``limits`` returns each project's session limits, from which a gateway's manifest
-        names when the platform stops it.
+        names when the platform stops it. While ``update_hold`` returns that a command
+        holds the platform with the update hold, a launch is refused.
         """
         self._registry = registry
         self._clients = clients
@@ -202,6 +215,7 @@ class LaunchService:
         self._certificates = certificates
         self._gateways = gateways
         self._limits = limits
+        self._update_hold = update_hold
         # When each session was last launched, which the culler counts as activity.
         self._launched: dict[str, datetime] = {}
         # A launch waits for the session's namespace. A deletion that ran meanwhile
@@ -239,6 +253,10 @@ class LaunchService:
     def _redirect_uri(self, session: Session) -> str:
         return self._gateways.redirect_uri(session.id)
 
+    def redirect_uris(self, project: str) -> set[str]:
+        """Return the sign-in callbacks of a project's sessions on the current session domain."""
+        return {self._redirect_uri(session) for session in self._registry.sessions_of(project)}
+
     def _context(self, project: Project, session_id: str) -> PlatformLaunchContext:
         # The billing binding comes from the registry and never from the caller.
         return PlatformLaunchContext(
@@ -258,11 +276,22 @@ class LaunchService:
         next one. The pod, claim, Service and route have names derived from the session,
         so a repeated launch yields one of each, and a running gateway keeps running.
         Membership is checked under the session's lock, so the revocation of a member
-        removed meanwhile runs after any launch that saw the membership.
+        removed meanwhile runs after any launch that saw the membership. A launch during
+        an update of the platform raises ``PlatformUpdatingError`` and leaves no gateway.
+        The hold is read before anything is prepared, and again after the gateway's pod
+        was created: a deployment counts the gateways some seconds after it took the
+        hold, so a pod of this launch is either there to be counted or the hold is
+        visible here, and the launch then stops the gateway it created.
         """
         with self.serialized(subject, project):
-            launch = self._prepare(self._registry.project(subject, project), subject, project)
-            self._gateways.start(launch.session)
+            found = self._registry.project(subject, project)
+            if self._update_hold():
+                raise PlatformUpdatingError
+            launch = self._prepare(found, subject, project)
+            created = self._gateways.start(launch.session)
+            if created and self._update_hold():
+                self.stop(subject, project)
+                raise PlatformUpdatingError
             self._launched[launch.session] = self._clock()
             return launch
 
@@ -371,6 +400,7 @@ class LaunchService:
             model_files = self._inference.prepare(session.id, project, reservation.amount, route)
         redirect_uri = self._redirect_uri(session)
         self._clients.ensure_project_client(project)
+        self._clients.ensure_project_scope(project)
         self._clients.add_redirect_uri(project, redirect_uri)
         volume = (
             None

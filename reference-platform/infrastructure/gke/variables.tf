@@ -92,6 +92,17 @@ variable "pod_pids_limit" {
   }
 }
 
+variable "control_plane_allowlist" {
+  description = "IPv4 address ranges that may connect to the address of the Kubernetes API, such as 203.0.113.0/24. The cluster's nodes are always allowed. Empty allows no other address; the DNS-based endpoint stays reachable with IAM."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for range in var.control_plane_allowlist : can(cidrhost(range, 0)) && can(regex("^[0-9.]+/[0-9]+$", range))])
+    error_message = "control_plane_allowlist must hold IPv4 address ranges in CIDR notation."
+  }
+}
+
 variable "dns_zone" {
   description = "Name of the Cloud DNS zone in the project that holds the platform's records and answers its certificate's DNS-01 challenges. Empty creates no records, service account or certificate."
   type        = string
@@ -151,4 +162,10 @@ variable "backup_retain_days" {
     condition     = var.backup_retain_days >= 1 && var.backup_retain_days <= 365 && floor(var.backup_retain_days) == var.backup_retain_days
     error_message = "backup_retain_days must be a whole number from 1 to 365."
   }
+}
+
+variable "kept_backup_plan" {
+  description = "Name of a backup plan of this cluster that an earlier removal kept outside the state, which the plan imports; gke_deployment.py sets it."
+  type        = string
+  default     = ""
 }

@@ -101,11 +101,14 @@ def test_the_console_sets_host_only_cookies_and_its_security_headers(
     assert headers["x-content-type-options"] == ["nosniff"]
     assert headers["referrer-policy"] == ["no-referrer"]
     # The document carries no data and sets no cookie; the page asks for the session.
-    assert "set-cookie" not in headers
+    sets_cookie = "set-cookie" in headers
+    assert not sets_cookie, "the console document sets a cookie"
     assert console.session(browser)[0] == 401
     started, finished = console.sign_in(browser)
     (transaction,) = started["set-cookie"]
-    assert transaction.startswith("__Host-heartwood-console-sign-in=")
+    # Cookie values stay out of the messages of failed assertions.
+    named = transaction.startswith("__Host-heartwood-console-sign-in=")
+    assert named, "the sign-in did not set the transaction cookie"
     assert _attributes(transaction) == [
         "Path=/",
         "HttpOnly",
@@ -121,7 +124,8 @@ def test_the_console_sets_host_only_cookies_and_its_security_headers(
         "Secure",
         "SameSite=Strict",
     ]
-    assert "Max-Age=0" in cookies["__Host-heartwood-console-sign-in"]
+    ended = "Max-Age=0" in cookies["__Host-heartwood-console-sign-in"]
+    assert ended, "the callback did not end the transaction cookie"
     status, answer = console.session(browser)
     assert status == 200
     assert set(answer) == {"name", "csrf_token"}
@@ -202,15 +206,16 @@ def test_an_old_sign_in_is_refused_until_a_fresh_one(cluster: Cluster, pod: str)
     bound = _bound(cluster)
     browser = Browser(cluster, pod, "researcher-one")
     _served(browser)
+    waiting = _waiting_request(cluster, pod)
+    decision = f"/api/requests/{waiting}/decision"
+    # A command line token of the administrator, taken before the bound passes.
+    device = device_sign_in(cluster, pod, username="researcher-one", scope="openid svc-console")
+    # The bound runs from this sign-in, so the slower steps above come before it.
     console.sign_in(browser)
     status, answer = console.change(
         browser, "/api/operations", console.review(browser, _ALLOCATION), csrf=console.csrf(browser)
     )
     assert status == 200, answer
-    waiting = _waiting_request(cluster, pod)
-    decision = f"/api/requests/{waiting}/decision"
-    # A command line token of the administrator, taken before the bound passes.
-    device = device_sign_in(cluster, pod, username="researcher-one", scope="openid svc-console")
     confirmation = console.review(browser, _ALLOCATION)
     time.sleep(bound + 2)
     status, answer = console.change(
@@ -262,7 +267,8 @@ def test_a_command_line_token_for_the_console_alone_is_accepted(cluster: Cluster
     assert "requests" in answer
     # A project token is for that project's gateways alone.
     project = device_sign_in(cluster, pod, username="researcher-one", scope="openid project-demo")
-    assert requests(project["access_token"])[0] == 401
+    refused = requests(project["access_token"])[0]
+    assert refused == 401
 
 
 @contextmanager
@@ -356,7 +362,8 @@ def test_an_account_created_at_run_time_signs_in_at_the_console_and_the_command_
             cluster, pod, username=username, scope="openid svc-console", password=password
         )
         # Without full scope, the command line token names the console alone.
-        assert claims(tokens["access_token"])["aud"] in ("heartwood-console", ["heartwood-console"])
+        audience = claims(tokens["access_token"])["aud"]
+        assert audience in ("heartwood-console", ["heartwood-console"])
         status, answer = request(
             cluster, pod, "GET", f"{CONSOLE}/api/requests", tokens["access_token"]
         )

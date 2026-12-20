@@ -14,7 +14,8 @@ restore test exercises what the chart and the services do with restored state.
 the manifests of the objects that `platform_backup.restored` selects and the files of
 each selected volume claim. `restore` runs against a new cluster before the chart is
 installed: it creates the two namespaces of the platform's state, applies the Secrets and
-the realm file, creates each claim again and writes its files back. A pod per claim reads
+the realm file, creates each claim again and writes its files back, and writes the
+restore record, as a restore with Backup for GKE does. A pod per claim reads
 or writes the files as the user that owns them, with their modes, modification times,
 symbolic links and `user.*` extended attributes, which hold the metadata of the object
 store. The digest of every file is recorded at `save` and compared after `restore`.
@@ -32,6 +33,7 @@ import json
 import subprocess
 import sys
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -327,7 +329,12 @@ class Copy:
             self._remove_helper(namespace)
             volumes[f"{namespace}/{claim}"] = {"user": user, "group": group, "files": digests}
             print(f"Saved {namespace}/{claim}: {len(digests)} entries", flush=True)
-        record = {"image": image, "objects": [_portable(item) for item in objects]}
+        record = {
+            "image": image,
+            "objects": [_portable(item) for item in objects],
+            # Every worker attempt in the copied journals was prepared before this time.
+            "completed_at": datetime.now(UTC).isoformat(),
+        }
         (directory / "objects.json").write_text(json.dumps({**record, "volumes": volumes}))
 
     def restore(self, directory: Path) -> None:
@@ -370,9 +377,15 @@ class Copy:
                 for item in self._items(namespace, "persistentvolumeclaims")
             }
             if phases <= {"Bound"}:
-                return
+                break
             time.sleep(5)
-        raise RuntimeError("A restored claim did not stay bound")
+        else:
+            raise RuntimeError("A restored claim did not stay bound")
+        # The copied cluster was deleted, so no worker of it runs any more.
+        completed = datetime.fromisoformat(record["completed_at"])
+        platform_backup.record_restore(
+            self.kubectl, f"volume-copy-{completed.strftime('%Y%m%dT%H%M%SZ')}", completed
+        )
 
 
 def _list(items: list[dict[str, Any]]) -> dict[str, Any]:

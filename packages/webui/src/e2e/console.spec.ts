@@ -141,6 +141,12 @@ for (const [name, colorScheme, width, height] of [
     }) => {
       await page.emulateMedia({ colorScheme });
       await page.setViewportSize({ width, height });
+      // The signed-out page stays after a sign-out in this browser; any other signed-out
+      // visit goes to the sign-in.
+      if (!signedIn)
+        await page.addInitScript(() =>
+          window.localStorage.setItem("heartwood-console-signed-out", "1"),
+        );
       await openConsole(page, signedIn);
       await expect(page.locator("html")).toHaveAttribute(
         "data-theme",
@@ -164,6 +170,27 @@ for (const [name, colorScheme, width, height] of [
           fullPage: true,
         });
     });
+
+test("sends a signed-out visit to the sign-in once", async ({ page }) => {
+  // A sign-in that comes back without a session, as when the browser keeps no cookie.
+  let signIns = 0;
+  await page.route("**/oauth/sign-in", (route) => {
+    signIns += 1;
+    return route.fulfill({
+      status: 302,
+      headers: { location: "/console.html" },
+    });
+  });
+  await openConsole(page, false);
+  await expect(page.getByRole("alert")).toHaveText(
+    "The sign-in did not complete. Sign in again to continue.",
+  );
+  await expect(page.getByRole("link", { name: "Sign in" })).toHaveAttribute(
+    "href",
+    "/oauth/sign-in",
+  );
+  expect(signIns).toBe(1);
+});
 
 test("follows a change of the system appearance without a toggle", async ({
   page,
@@ -642,7 +669,7 @@ for (const [name, colorScheme, width, height] of [
             operation.kind === "project.create" ?
               [
                 "Project trial is created without members, with the billing attribution grant-t and the policy policy-1.",
-                "A project created at run time has no bucket, datasets, client scope project-trial or job policy, and a session in it launches only after its inference budget has an allocation.",
+                "A project created at run time has no bucket, datasets or job policy, and a session in it launches only after its inference budget has an allocation.",
               ]
             : ["The compute allocation of demo changes from 40 to 70 USD."],
         },

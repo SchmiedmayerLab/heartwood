@@ -14,12 +14,13 @@ import time
 from subprocess import CompletedProcess
 from unittest.mock import Mock
 
+import identity
 import pytest
-import test_job_service
+from identity import SessionTokens
 from kube import Cluster, require_refusal, without_node_topology
 from test_hosted_gateways import changed_annotation_values
 from test_hosted_worker import synthetic_models
-from test_job_service import GpuNodes, Researcher, other_selector
+from test_job_service import GpuNodes, other_selector
 from test_local_model import _stopped_runtime_seconds, unreachable_runtime_seconds
 
 _KIND = Cluster("kind-heartwood")
@@ -175,7 +176,7 @@ def _token(expiry: float, number: int = 0) -> str:
     return f"header.{payload.rstrip('=')}.signature"
 
 
-def test_a_researcher_takes_a_new_token_before_the_current_one_expires(
+def test_session_tokens_are_renewed_before_they_expire(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     issued: list[str] = []
@@ -184,17 +185,20 @@ def test_a_researcher_takes_a_new_token_before_the_current_one_expires(
         issued.append(_token(time.time() + 300, len(issued)))
         return 200, {"access_token": issued[-1]}
 
-    monkeypatch.setattr(test_job_service, "sign_in", lambda *_, **__: {"access_token": "a"})
-    monkeypatch.setattr(test_job_service, "exchange", exchange)
-    researcher = Researcher.__new__(Researcher)
-    researcher.cluster, researcher.pod = _KIND, "probe"
-    researcher._clients = {
-        "other": {"client_id": "c", "client_secret": "s", "redirect_uri": "https://r"}
-    }
-    researcher._tokens = {}
-    first = researcher.token("other")
-    assert researcher.token("other") == first
+    monkeypatch.setattr(identity, "sign_in", lambda *_, **__: {"access_token": "a"})
+    monkeypatch.setattr(identity, "exchange", exchange)
+    tokens = SessionTokens(
+        _KIND,
+        "probe",
+        username="researcher-one",
+        client_id="c",
+        client_secret="s",
+        redirect_uri="https://r",
+        services=("jobs",),
+    )
+    first = tokens["jobs"]
+    assert tokens["jobs"] == first
     # A token within a minute of its expiry is replaced.
-    researcher._tokens["other"] = _token(time.time() + 30)
-    assert researcher.token("other") == issued[-1] != first
+    tokens._tokens["jobs"] = _token(time.time() + 30)
+    assert tokens["jobs"] == issued[-1] != first
     assert len(issued) == 2

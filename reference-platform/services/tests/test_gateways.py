@@ -33,6 +33,7 @@ from heartwood_platform.control.idle import (
     SessionLimits,
 )
 from heartwood_platform.control.sessions import SessionError
+from heartwood_platform.control.update_hold import UpdateHold
 from httpx2 import Response
 from pydantic import ValidationError
 from test_control_app import _ALICE, _BOB, _NOW, GATEWAY_VALUES, SETTINGS, Platform, _id
@@ -101,6 +102,8 @@ def test_a_launch_runs_the_pod_claim_service_and_route_of_the_session(platform: 
     spec = pod["spec"]
     assert spec["serviceAccountName"] == name
     assert (spec["hostname"], spec["subdomain"]) == (name, "hw-gateways")
+    # The gateway has time to revoke its worker when the pod is deleted.
+    assert spec["terminationGracePeriodSeconds"] == 420
     (container,) = spec["containers"]
     arguments = container["args"]
     assert arguments[arguments.index("--public-origin") + 1] == origin
@@ -496,6 +499,11 @@ class Culling:
             lambda _project: _LIMITS,
             platform.operations,
             clock=lambda: self.now,
+            update_drain=UpdateHold(
+                Kubernetes(platform.kubernetes.client()),
+                "heartwood-platform",
+                clock=lambda: self.now,
+            ).draining,
         )
 
     def running(self) -> set[str]:
@@ -623,6 +631,243 @@ def test_each_gateway_is_culled_on_its_own_report(culling: Culling) -> None:
     assert culling.running() == {bob}
 
 
+_HOLD = "/api/v1/namespaces/heartwood-platform/configmaps/heartwood-update-hold"
+
+
+def _hold(
+    platform: Platform,
+    expires_at: object = "2026-11-19T13:00:00+00:00",
+    drain: str | None = "true",
+) -> None:
+    """Create the update hold of a deployment that runs at the tests' time."""
+    data: dict[str, object] = {} if expires_at is None else {"expires_at": expires_at}
+    if drain is not None:
+        data["drain"] = drain
+    platform.kubernetes.objects[_HOLD] = {
+        "kind": "ConfigMap",
+        "metadata": {"name": "heartwood-update-hold", "namespace": "heartwood-platform"},
+        "data": data,
+    }
+
+
+def _start(platform: Platform, session: str) -> None:
+    """Report the gateway container of a session's pod as running."""
+    pod = platform.kubernetes.objects[f"{_PODS}/hw-gw-{session}"]
+    pod["status"] = {"containerStatuses": [{"name": "gateway", "state": {"running": {}}}]}
+
+
+def test_an_update_hold_stops_each_gateway_that_drains_for_the_update(culling: Culling) -> None:
+    platform = culling.platform
+    idle, busy = _launch(platform), _launch(platform, _BOB)
+    for session in (idle, busy):
+        _start(platform, session)
+        # Recent activity and an open event stream keep neither gateway for an update.
+        culling.activity.reports[session] = _report(client_connections=1)
+    culling.activity.drained[busy] = False
+    _hold(platform)
+
+    assert culling.culler.sweep() == [(idle, "update")]
+    assert culling.running() == {busy}
+    update = [request for session, request in culling.activity.drains if session == idle]
+    assert [(request.purpose, request.idle_limit_seconds) for request in update] == [
+        ("update", None)
+    ]
+    # The volume stays for the next launch, and the journal names the rule.
+    assert f"hw-home-{idle}" in _objects(platform, _CLAIMS)
+    accepted, applied = platform.journal.entries()[-2:]
+    for entry in (accepted, applied):
+        assert (entry["actor"], entry["channel"], entry["reason"]) == (
+            "platform",
+            "platform",
+            "update",
+        )
+    assert applied["outcome"] == "applied"
+
+    # The busy gateway stops once its work ended.
+    culling.activity.drained[busy] = True
+    assert culling.culler.sweep() == [(busy, "update")]
+
+
+def test_an_update_hold_stops_a_gateway_whose_container_never_started(culling: Culling) -> None:
+    session = _launch(culling.platform)
+    _hold(culling.platform)
+    assert culling.culler.sweep() == [(session, "update")]
+    assert culling.activity.drains == []
+
+
+def test_a_gateway_that_does_not_answer_is_kept_through_an_update(culling: Culling) -> None:
+    session = _launch(culling.platform)
+    _start(culling.platform, session)
+    culling.activity.drained[session] = None
+    _hold(culling.platform)
+    assert culling.culler.sweep() == []
+    assert culling.running() == {session}
+
+
+def test_a_gateway_that_work_keeps_through_an_update_still_ends_at_its_maximum(
+    culling: Culling,
+) -> None:
+    session = _launch(culling.platform)
+    _start(culling.platform, session)
+    culling.activity.drained[session] = False
+    _hold(culling.platform, "2026-11-20T12:00:00+00:00")
+    culling.now = _NOW + timedelta(seconds=3600 + 120)
+    assert culling.culler.sweep() == [(session, "maximum-duration")]
+
+
+def test_without_a_hold_or_after_its_expiry_gateways_follow_their_limits_alone(
+    culling: Culling,
+) -> None:
+    session = _launch(culling.platform)
+    _start(culling.platform, session)
+    culling.activity.reports[session] = _report(client_connections=1)
+    assert culling.culler.sweep() == []
+    _hold(culling.platform, "2026-11-19T12:00:00+00:00")
+    assert culling.culler.sweep() == []
+    assert culling.activity.drains == []
+    assert culling.running() == {session}
+
+
+def test_a_hold_without_its_drain_refuses_launches_and_stops_no_gateway(
+    culling: Culling,
+) -> None:
+    platform = culling.platform
+    session = _launch(platform)
+    _start(platform, session)
+    _hold(platform, drain="false")
+    assert culling.culler.sweep() == []
+    assert culling.activity.drains == []
+    assert culling.running() == {session}
+    response = _run(platform, "session.launch", subject=_BOB)
+    assert response.status_code == 503
+    # The deployment switches the drain on before it changes the release.
+    _hold(platform)
+    assert culling.culler.sweep() == [(session, "update")]
+
+
+@pytest.mark.parametrize("drain", [None, "", "False", "no"])
+def test_a_drain_other_than_false_counts_as_on(culling: Culling, drain: str | None) -> None:
+    session = _launch(culling.platform)
+    _hold(culling.platform, drain=drain)
+    assert culling.culler.sweep() == [(session, "update")]
+
+
+@pytest.mark.parametrize("expires_at", [None, "soon", "2026-11-19T13:00:00", 5])
+def test_a_hold_without_a_readable_expiry_stays_in_force(
+    culling: Culling, expires_at: object
+) -> None:
+    session = _launch(culling.platform)
+    _hold(culling.platform, expires_at)
+    assert culling.culler.sweep() == [(session, "update")]
+
+
+def test_a_launch_during_an_update_is_refused_and_journaled(platform: Platform) -> None:
+    _hold(platform)
+    response = _run(platform, "session.launch")
+    assert response.status_code == 503
+    assert response.json()["error"] == (
+        "the platform is being updated; launch the session again in a few minutes"
+    )
+    assert _objects(platform, _PODS) == {}
+    assert platform.registry.session(_ALICE, "demo") is None
+    accepted, refused = platform.journal.entries()[-2:]
+    assert (accepted["outcome"], refused["outcome"]) == ("accepted", "refused")
+    assert refused["reason"] == response.json()["error"]
+
+    # The launch succeeds on the same volume once the deployment released the hold.
+    del platform.kubernetes.objects[_HOLD]
+    assert _run(platform, "session.launch").status_code == 200
+
+
+def test_a_hold_taken_while_a_launch_prepares_its_session_leaves_no_gateway(
+    platform: Platform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prepare = platform.launches._prepare
+
+    def held_meanwhile(*arguments: Any, **options: Any) -> Any:  # noqa: ANN401
+        launch = prepare(*arguments, **options)
+        # A deployment takes the hold while the session's namespace is provisioned.
+        _hold(platform)
+        return launch
+
+    monkeypatch.setattr(platform.launches, "_prepare", held_meanwhile)
+    response = _run(platform, "session.launch")
+    assert response.status_code == 503
+    assert "the platform is being updated" in response.json()["error"]
+    # The launch stopped the gateway that it had created: no pod, Service or route is
+    # left, and the volume stays.
+    for collection in (_PODS, _SERVICES, _ROUTES, _POLICIES):
+        assert _objects(platform, collection) == {}, collection
+    assert len(_objects(platform, _CLAIMS)) == 1
+    # The session is as after a stop, and launches once the hold is gone.
+    assert platform.registry.session(_ALICE, "demo") is not None
+    monkeypatch.undo()
+    del platform.kubernetes.objects[_HOLD]
+    assert _run(platform, "session.launch").status_code == 200
+    assert len(_objects(platform, _PODS)) == 1
+
+
+def test_a_launch_of_a_running_session_during_a_hold_keeps_its_gateway(
+    platform: Platform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = _launch(platform)
+    uid = platform.kubernetes.objects[f"{_PODS}/hw-gw-{session}"]["metadata"]["uid"]
+    prepare = platform.launches._prepare
+
+    def held_meanwhile(*arguments: Any, **options: Any) -> Any:  # noqa: ANN401
+        launch = prepare(*arguments, **options)
+        _hold(platform)
+        return launch
+
+    monkeypatch.setattr(platform.launches, "_prepare", held_meanwhile)
+    # The pod was there before the hold, so the deployment's drain decides about it.
+    assert _run(platform, "session.launch").status_code == 200
+    assert platform.kubernetes.objects[f"{_PODS}/hw-gw-{session}"]["metadata"]["uid"] == uid
+
+
+def test_a_gateway_that_started_since_the_listing_is_asked_to_drain(
+    culling: Culling, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    platform = culling.platform
+    session = _launch(platform)
+    _hold(platform)
+    listed = culling.culler._gateways.gateways
+
+    def started_meanwhile(**options: Any) -> Any:  # noqa: ANN401
+        gateways = listed(**options)
+        # The container starts after the sweep listed its pod as waiting.
+        _start(platform, session)
+        return gateways
+
+    monkeypatch.setattr(culling.culler._gateways, "gateways", started_meanwhile)
+    culling.activity.drained[session] = False
+    assert culling.culler.sweep() == []
+    assert [request.purpose for _, request in culling.activity.drains] == ["update"]
+    assert culling.running() == {session}
+
+
+def test_a_session_stopped_for_an_update_launches_again_on_its_volume(culling: Culling) -> None:
+    platform = culling.platform
+    session = _launch(platform)
+    _hold(platform)
+    assert culling.culler.sweep() == [(session, "update")]
+    del platform.kubernetes.objects[_HOLD]
+    assert _launch(platform) == session
+    assert set(_objects(platform, _CLAIMS)) == {f"hw-home-{session}"}
+    assert culling.running() == {session}
+
+
+def test_a_hold_that_cannot_be_read_fails_the_launch_and_the_sweep(culling: Culling) -> None:
+    platform = culling.platform
+    session = _launch(platform)
+    platform.kubernetes.failing.add(("GET", _HOLD))
+    assert _run(platform, "session.launch", _BOB).status_code == 502
+    assert platform.registry.session(_BOB, "demo") is None
+    with pytest.raises(httpx.HTTPStatusError):
+        culling.culler.sweep()
+    assert culling.running() == {session}
+
+
 def test_a_gateway_pod_without_a_session_is_stopped(culling: Culling) -> None:
     session = _launch(culling.platform)
     culling.platform.registry.delete_session(_ALICE, "demo")
@@ -642,6 +887,7 @@ def test_the_activity_client_calls_the_listener_of_the_session(platform: Platfor
         body = json.loads(request.content)
         assert body == {
             "schema_version": "heartwood.gateway-drain-request.v1",
+            "purpose": "idle",
             "idle_limit_seconds": 60,
             "review_limit_seconds": None,
         }
@@ -655,7 +901,9 @@ def test_the_activity_client_calls_the_listener_of_the_session(platform: Platfor
     client = ActivityClient(httpx.Client(transport=httpx.MockTransport(handle)), gateways.pod_host)
     assert client.activity("abc").idle_seconds == 5
     request = GatewayDrainRequest(
-        schema_version="heartwood.gateway-drain-request.v1", idle_limit_seconds=60
+        schema_version="heartwood.gateway-drain-request.v1",
+        purpose="idle",
+        idle_limit_seconds=60,
     )
     assert client.drain("abc", request).status == "busy"
     assert [str(request.url) for request in requests] == [

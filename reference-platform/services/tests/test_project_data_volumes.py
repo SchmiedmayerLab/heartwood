@@ -119,10 +119,12 @@ def test_a_successful_copy_makes_the_claim_attachable_and_removes_the_job(
 
     claim = fixture.claim()
     assert volume.model_dump() == {
-        "claim_name": "hw-project-data-aaaaaaaaaaaaaaaa",
+        "claim_name": "hw-project-volume-aaaaaaaaaaaaaaaa",
         "claim_uid": claim["metadata"]["uid"],
         "content_sha256": "a" * 64,
         "mount_path": "/data",
+        # Workers mount the directory the copy fills, not the file system's root.
+        "sub_path": "data",
         "objects": 2,
     }
     assert claim["metadata"]["labels"] == {
@@ -168,6 +170,9 @@ def test_the_copy_job_runs_restricted_without_credentials(fixture: Fixture) -> N
         "readOnlyRootFilesystem": True,
     }
     assert "env" not in container
+    # The copy fills the data directory of the volume it mounts.
+    assert container["args"][-1] == "/volume"
+    assert {"name": "data", "mountPath": "/volume"} in container["volumeMounts"]
     assert {volume["name"]: set(volume) - {"name"} for volume in pod["volumes"]} == {
         "plan": {"secret"},
         "ca": {"configMap"},
@@ -201,7 +206,27 @@ def test_an_unchanged_catalog_reuses_the_filled_claim(fixture: Fixture) -> None:
     first = fixture.fill()
     second = fixture.fill()
     assert first == second
+    assert second.sub_path == "data"
     assert len(fixture.created(_JOBS)) == 1
+
+
+def test_a_complete_claim_with_objects_at_its_root_is_copied_anew_and_removed(
+    fixture: Fixture,
+) -> None:
+    # A complete claim of the same content under another name, with its objects at the root.
+    fixture.kubernetes.job_outcomes = ["Complete", "Complete"]
+    earlier = fixture.fill()
+    root_layout = f"hw-project-data-{'a' * 16}"
+    claim = fixture.kubernetes.objects.pop(f"{_CLAIMS}/{earlier.claim_name}")
+    claim["metadata"]["name"] = root_layout
+    fixture.kubernetes.objects[f"{_CLAIMS}/{root_layout}"] = claim
+    current = fixture.fill()
+    assert current.claim_name == earlier.claim_name != root_layout
+    assert current.sub_path == "data"
+    assert len(fixture.created(_JOBS)) == 2
+    assert list(fixture.kubernetes.kind("PersistentVolumeClaim", _NAMESPACE)) == [
+        current.claim_name
+    ]
 
 
 def test_a_failed_copy_is_run_again_with_new_urls(fixture: Fixture) -> None:
