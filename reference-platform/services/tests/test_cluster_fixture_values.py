@@ -78,7 +78,7 @@ def _render(*values: Path) -> list[dict[str, Any]]:
     [
         (
             (_FIXTURES, _CHART / "values-gke.yaml"),
-            {"cloud.google.com/gke-accelerator": "nvidia-l4", "cloud.google.com/gke-spot": "true"},
+            {"cloud.google.com/gke-accelerator": "nvidia-l4"},
         ),
         ((_CHART / "values-kind.yaml",), {"heartwood.platform/simulated-gpu": "true"}),
     ],

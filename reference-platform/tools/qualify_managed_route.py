@@ -10,6 +10,8 @@
 installs the platform chart and records the commit and the installed image references in
 the ConfigMap managed-route-build.
 It reuses a named cluster on which the chart is installed.
+`record` writes that ConfigMap on another cluster, such as a GKE cluster, whose chart was
+installed with the images of a verified record of published images.
 
 `run` adds an OpenAI-compatible model to the route's LiteLLM proxy and runs one coding
 task as the first synthetic researcher, in a session of project demo that the control
@@ -20,7 +22,9 @@ route's price per token and two limits bound the spending: each session reserves
 the run limit, and the project's sessions together at most the project limit. The run
 writes a record without prompts, outputs or credentials to its output directory. It
 requires a clean checkout of the commit from which the cluster's images were built, and
-the image references that `platform` installed.
+the image references that `platform` or `record` recorded. On kind it installs the chart
+with the kind values; on another cluster it upgrades the installed release with its
+values.
 
 The model's API key comes from an existing Secret of the platform namespace, from an
 environment variable, or from the macOS login Keychain. A key read from the environment
@@ -52,7 +56,9 @@ from typing import Any
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
+CHART = ROOT / "reference-platform/chart/heartwood-platform"
 sys.path.insert(0, str(ROOT / "reference-platform/tests/cluster"))
+sys.path.insert(0, str(ROOT / "reference-platform/tools"))
 
 from browser import Browser, Server, error_codes, events_of, pending_group  # noqa: E402
 from identity import (  # noqa: E402
@@ -65,6 +71,13 @@ from identity import (  # noqa: E402
     request,
 )
 from kube import PROBE_CA, Cluster  # noqa: E402
+from publish_images import (  # noqa: E402
+    MAIN,
+    RecordError,
+    chart_pins,
+    read_record,
+    verify_attestation,
+)
 
 SCHEMA = "heartwood.managed-route-qualification.v1"
 RECORD = "managed-route-qualification.json"
@@ -367,22 +380,43 @@ def check_provenance(cluster: Cluster, commit: str) -> None:
     data = (json.loads(built.stdout).get("data") or {}) if not built.returncode else {}
     if not data:
         raise SystemExit(
-            f"The cluster has no build record {BUILD_RECORD}; run `platform` on a new cluster."
+            f"The cluster has no build record {BUILD_RECORD}; run `platform` or `record` first."
         )
     if data.get("commit") != commit:
-        raise SystemExit(
-            f"The cluster's images were not built from {commit}; run `platform` on a new cluster."
-        )
+        raise SystemExit(f"The cluster's images were not built from {commit}.")
     if json.loads(data.get("images", "null")) != deployed_images(installed_values(cluster.context)):
-        raise SystemExit("The installed images differ from the ones that `platform` installed.")
+        raise SystemExit("The installed images differ from the recorded ones.")
 
 
-def configure_route(name: str, route: Route, budget: Budget) -> dict[str, str]:
+def kind_name(cluster: Cluster) -> str | None:
+    """Return the name of a kind cluster, or None for a cluster without kind nodes.
+
+    kind writes the context kind-NAME, and install-chart.sh selects the cluster by NAME.
+    """
+    found = cluster.kubectl("get", "nodes", "--output=json")
+    if found.returncode:
+        raise RuntimeError("Could not read the cluster's nodes")
+    kind = {
+        node["spec"].get("providerID", "").startswith("kind://")
+        for node in json.loads(found.stdout)["items"]
+    }
+    if kind == {False}:
+        return None
+    name = cluster.context.removeprefix("kind-")
+    if kind != {True} or name == cluster.context:
+        raise SystemExit("A kind cluster must be selected by the context kind-NAME of kind.")
+    return name
+
+
+def configure_route(cluster: Cluster, route: Route, budget: Budget) -> dict[str, str]:
     """Upgrade the installed chart with the route model and the run's limits.
 
-    Return the image references that the installation runs.
+    On kind the chart is installed again with the kind values; on another cluster the
+    release is upgraded with its installed values. Return the image references that the
+    installation runs.
     """
-    context = f"kind-{name}"
+    context = cluster.context
+    name = kind_name(cluster)
     helm = ["helm", "--kube-context", context, "--namespace", PLATFORM]
     values = installed_values(context)
     computed = json.loads(
@@ -392,7 +426,25 @@ def configure_route(name: str, route: Route, budget: Budget) -> dict[str, str]:
     with TemporaryDirectory() as directory:
         path = Path(directory) / "values.json"
         path.write_text(json.dumps(upgraded), encoding="utf-8")
-        _run(["bash", "reference-platform/cluster/install-chart.sh", name, "--values", str(path)])
+        if name is not None:
+            _run(
+                ["bash", "reference-platform/cluster/install-chart.sh", name, "--values", str(path)]
+            )
+        else:
+            _run(
+                [
+                    *helm,
+                    "upgrade",
+                    "heartwood-platform",
+                    str(CHART),
+                    "--reuse-values",
+                    "--values",
+                    str(path),
+                    "--wait",
+                    "--timeout",
+                    "10m",
+                ]
+            )
     # LiteLLM reads the model's key from its environment at start.
     kubectl = ["kubectl", "--context", context, f"--namespace={PLATFORM}"]
     _run([*kubectl, "rollout", "restart", "deployment/litellm"])
@@ -814,7 +866,7 @@ def run(arguments: argparse.Namespace) -> None:
     # Before any child process starts, so none inherits a key variable.
     environment_key = take_environment_key(arguments)
     commit = _clean_checkout()
-    cluster = Cluster(f"kind-{arguments.cluster}")
+    cluster = Cluster(arguments.context)
     check_provenance(cluster, commit)
     if arguments.api_key_secret:
         found = cluster.kubectl("get", f"--namespace={PLATFORM}", f"secret/{secret_name}")
@@ -859,7 +911,7 @@ def run(arguments: argparse.Namespace) -> None:
                 store_key(cluster.context, key)
                 key_stored = True
             del key
-            record["images"] = configure_route(arguments.cluster, route, budget)
+            record["images"] = configure_route(cluster, route, budget)
         with _probe_ca(cluster), probe(cluster, _PROBE, _PROBE_IMAGE) as pod:
             with steps.step("researcher_signed_in"):
                 load_researcher_identifiers(cluster)
@@ -1118,6 +1170,49 @@ def platform(arguments: argparse.Namespace) -> None:
     print(f"The cluster {name} runs the reference platform of {revision}.")
 
 
+def record(arguments: argparse.Namespace) -> None:
+    """Record the commit and installed images of a chart installed from published images.
+
+    The record of published images must carry its attestation and name the checkout's
+    commit, and the installation must pin each of its images and its worker's interpreter,
+    stage the worker image alone and set no other image.
+    """
+    commit = _clean_checkout()
+    path: Path = arguments.published_images
+    try:
+        published = read_record(path, arguments.source_ref)
+    except RecordError as error:
+        raise SystemExit(f"The record of published images is refused: {error}.") from None
+    verify_attestation(str(path), arguments.repository, published["commit"], arguments.source_ref)
+    if published["commit"] != commit:
+        raise SystemExit(f"The published images were not built from {commit}.")
+    cluster = Cluster(arguments.context)
+    images = deployed_images(installed_values(cluster.context))
+    pins = chart_pins(published)
+    expected = {
+        **pins,
+        "control.modelRoute.binaries": json.dumps([published["worker_interpreter"]]),
+        "sessions.stagingImages": json.dumps([pins["control.worker.image"]]),
+    }
+    # The supervisor and sandbox images stay the chart's upstream pins, which the gateway
+    # build pins too, so an OpenShell repository may only be empty.
+    others = {name: value for name, value in images.items() if name not in expected}
+    if any(images.get(name) != value for name, value in expected.items()) or others not in (
+        {},
+        {"images.openshellRepository": ""},
+    ):
+        raise SystemExit("The installed images differ from the published images.")
+    cluster.apply(
+        {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": BUILD_RECORD, "namespace": PLATFORM},
+            "data": {"commit": commit, "tag": f"sha-{commit}", "images": json.dumps(images)},
+        }
+    )
+    print(f"The cluster {cluster.context} runs the published images of {commit}.")
+
+
 def main() -> None:
     """Parse the command line and run the selected command."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -1155,17 +1250,21 @@ def main() -> None:
         action="store_true",
         help=f"Keep the Secret {PROVIDER_SECRET} that the run writes",
     )
-    for command in (build, execute):
-        command.add_argument("--cluster", required=True, help="Name of the kind cluster")
+    build.add_argument("--cluster", required=True, help="Name of the kind cluster")
+    recorded = commands.add_parser("record", help=record.__doc__)
+    recorded.add_argument(
+        "--published-images", type=Path, required=True, help="published-images.json"
+    )
+    recorded.add_argument("--source-ref", default=MAIN, help="The branch the images are from")
+    recorded.add_argument("--repository", default="SchmiedmayerLab/heartwood")
+    for command in (execute, recorded):
+        command.add_argument("--context", required=True, help="kubectl context of the cluster")
     arguments = parser.parse_args()
     if arguments.command == "run" and bool(arguments.keychain_service) != bool(
         arguments.keychain_account
     ):
         parser.error("--keychain-service and --keychain-account go together")
-    if arguments.command == "platform":
-        platform(arguments)
-    else:
-        run(arguments)
+    {"platform": platform, "record": record, "run": run}[arguments.command](arguments)
 
 
 if __name__ == "__main__":

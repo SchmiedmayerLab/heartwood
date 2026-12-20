@@ -480,3 +480,95 @@ def test_inventory_collects_each_nodes_images_or_refuses_the_platform(
             }
         expected[node] = {"platform": "linux/amd64", "images": images}
     assert json.loads(target.read_bytes()) == expected
+
+
+def _blob(document: dict[str, Any]) -> tuple[str, bytes]:
+    raw = json.dumps(document).encode()
+    return "sha256:" + hashlib.sha256(raw).hexdigest(), raw
+
+
+@pytest.mark.parametrize("tampered", [False, True], ids=["verified", "tampered"])
+def test_registry_inventory_reads_each_manifest_by_digest_without_node_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tampered: bool
+) -> None:
+    monkeypatch.syspath_prepend(str(_ROOT / "reference-platform/tools"))
+    import oci_identity
+    from oci_identity import check_runtime
+
+    config = "sha256:" + "c" * 64
+    child, child_raw = _blob(
+        {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {"digest": config},
+        }
+    )
+    index, index_raw = _blob(
+        {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [
+                {
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": child,
+                    "platform": {"os": "linux", "architecture": "amd64"},
+                }
+            ],
+        }
+    )
+    blobs = {index: index_raw, child: child_raw + (b" " if tampered else b"")}
+    references = {
+        role: f"registry.test/{role}@{index}"
+        for role in ("worker", "replacement_worker", "supervisor", "sandbox")
+    }
+    source = tmp_path / "images.json"
+    source.write_text(json.dumps({"image_references": references}))
+    target = tmp_path / "inventory.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "oci_identity",
+            *("--images", str(source), "--output", str(target)),
+            *("--context", "gke-test", "--from-registry"),
+        ],
+    )
+    nodes = [
+        {
+            "metadata": {"name": node},
+            "status": {"nodeInfo": {"architecture": "amd64", "operatingSystem": "linux"}},
+        }
+        for node in ("first", "second")
+    ]
+    monkeypatch.setattr(subprocess, "check_output", lambda _: json.dumps({"items": nodes}).encode())
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: pytest.fail("no node is reached"))
+    fetched: list[str] = []
+
+    def manifest(reference: str) -> bytes:
+        fetched.append(reference)
+        repository, _, digest = reference.partition("@")
+        assert repository.startswith("registry.test/")
+        return blobs[digest] + b"\n"
+
+    monkeypatch.setattr(oci_identity, "registry_manifest", manifest)
+    if tampered:
+        with pytest.raises(ValueError, match="differ from their digest"):
+            oci_identity.main()
+        assert not target.exists()
+        return
+    oci_identity.main()
+    inventory = json.loads(target.read_bytes())
+    assert set(inventory) == {"first", "second"}
+    assert fetched == [f"registry.test/{role}@{d}" for role in references for d in (index, child)]
+    for node in inventory.values():
+        assert node["platform"] == "linux/amd64"
+        assert {reference: row["role"] for reference, row in node["images"].items()} == {
+            reference: "worker" if role == "replacement_worker" else role
+            for role, reference in references.items()
+        }
+        for reference, row in node["images"].items():
+            assert row["config_id"] == config
+            assert row["manifests"] == {index: index_raw.decode(), child: child_raw.decode()}
+            # The gateway's admission accepts the running identity a node reports for it.
+            for running in (reference, f"containerd://{config}", child):
+                check_runtime(reference, running, "amd64", row["manifests"], row["config_id"])

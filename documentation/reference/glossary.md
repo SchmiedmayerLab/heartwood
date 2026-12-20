@@ -180,6 +180,9 @@ SPDX-License-Identifier: MIT
 **kind**
 : Kubernetes in Docker, a tool that runs a Kubernetes cluster in containers; continuous integration uses it for the Kubernetes cluster stage.
 
+**Konnectivity**
+: A proxy through which a Kubernetes control plane reaches nodes and pods; on GKE its `konnectivity-agent` pods in `kube-system` carry the control plane's connections, such as admission webhook calls, to pods.
+
 **Kubernetes pod**
 : The unit in which a Kubernetes cluster runs one or more containers that share a network identity and volumes; the OpenShell Kubernetes driver runs each sandbox as a workload pod and a supervisor pod.
 

@@ -465,10 +465,7 @@ _GPU_PROJECT = (
     'projects=[{"id":"synthetic","billingAttributionRef":"synthetic-grant",'
     '"policyRef":"synthetic-policy","gpu":true}]'
 )
-_GKE_SELECTOR = {
-    "cloud.google.com/gke-accelerator": "nvidia-l4",
-    "cloud.google.com/gke-spot": "true",
-}
+_GKE_SELECTOR = {"cloud.google.com/gke-accelerator": "nvidia-l4"}
 
 
 def _render_gpu_project(*arguments: str) -> list[dict[str, Any]]:

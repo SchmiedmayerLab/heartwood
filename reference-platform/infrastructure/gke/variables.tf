@@ -51,9 +51,34 @@ variable "gpu_machine_type" {
 }
 
 variable "gpu_node_count_max" {
-  description = "Upper bound of the GPU node pool autoscaler. The pool scales from zero."
+  description = "Upper bound of the GPU node pool autoscaler in each of the pool's zones. The pool scales from zero."
   type        = number
   default     = 1
+}
+
+variable "gpu_provisioning" {
+  description = "Provisioning model of the GPU nodes: spot, which Compute Engine can preempt and offers at a lower price, or on-demand."
+  type        = string
+  default     = "spot"
+
+  validation {
+    condition     = contains(["spot", "on-demand"], var.gpu_provisioning)
+    error_message = "gpu_provisioning must be spot or on-demand."
+  }
+}
+
+variable "gpu_zones" {
+  description = "Zones of the region in which the GPU node pool may add nodes. Empty places the pool in the cluster's zone."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition = (
+      length(distinct(var.gpu_zones)) == length(var.gpu_zones)
+      && alltrue([for zone in var.gpu_zones : can(regex("^${var.region}-[a-z]$", zone))])
+    )
+    error_message = "gpu_zones must name distinct zones of the region, such as us-central1-b."
+  }
 }
 
 variable "pod_pids_limit" {
