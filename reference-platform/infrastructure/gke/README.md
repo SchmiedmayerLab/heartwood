@@ -67,7 +67,7 @@ OpenTofu releases its state lock when it is interrupted; a lock that remains aft
 ### Identity Provider Client Secret
 
 When the chart values set `keycloak.identityProvider.clientSecretName`, Keycloak does not start without that Secret in `heartwood-platform`, so the command needs it before it installs the chart.
-With `--provider-client-secret SECRET`, it reads the latest version of the secret `SECRET` in the project's Secret Manager before it asks, which needs the Secret Manager API in the project and `roles/secretmanager.secretAccessor` on that secret for the account that runs the command, such as `heartwood-operator`; `gke_project.py setup` grants neither.
+With `--provider-client-secret SECRET`, it reads the latest version of the secret `SECRET` in the project's Secret Manager before it asks, which needs the Secret Manager API in the project and `roles/secretmanager.secretAccessor` restricted to that secret for the account that runs the command. `gke_project.py setup --provider-client-secret SECRET` prepares the container and scoped operator access. Register the provider with the institution and add the issued credential to the named secret through a private input process before deployment. Setup leaves existing secret versions intact.
 Once the cluster and the namespace exist, it creates or replaces the Secret named by `clientSecretName` with that value under the key `client-secret`, without one trailing newline, with a server-side apply.
 The value passes only through the standard output of `gcloud` and the standard input of `kubectl`, and is in no command line, file, log or OpenTofu state.
 A later run with the option writes the value again, also without a question when nothing else changes, which leaves an unchanged Secret as it is and lets a new version take effect in Keycloak within about a minute.
@@ -136,15 +136,16 @@ Without a DNS zone, the console host and the session domain come from `--values`
 #### Retained Public Certificate
 
 Each project has one trusted public host set.
-Enable the Secret Manager API (`secretmanager.googleapis.com`). Create the Secret Manager secret `heartwood-public-tls` outside the cluster and OpenTofu state and keep it through removal.
+Run `gke_project.py setup --dns-zone ZONE --public-tls` to prepare the persistent Secret Manager secret `heartwood-public-tls` and scoped operator roles. Setup creates an empty container only if none exists, keeps it outside the cluster and OpenTofu state, and reads no secret values.
 Run the deployment tool with the locked Python environment in `reference-platform/services` for certificate validation.
-The operator and the renewal workload need the project custom role `heartwoodCertificate` bound only on that secret with `secretmanager.secrets.get`, `secretmanager.secrets.update`, `secretmanager.versions.list`, `secretmanager.versions.access` and `secretmanager.versions.add`.
+The operator and the renewal workload need the project custom role `heartwoodCertificate` scoped to that secret and its versions with `secretmanager.secrets.get`, `secretmanager.secrets.update`, `secretmanager.versions.list`, `secretmanager.versions.access` and `secretmanager.versions.add`.
 The update permission lets the writer advance a version alias and also permits other metadata changes.
 The workload uses the GKE workload identity principal for the Kubernetes ServiceAccount `heartwood-platform/heartwood-public-tls`.
 It has no Kubernetes API token.
 Keep secret administration and retirement separate from these grants.
 
-The operator also needs `resourcemanager.projects.get`, `resourcemanager.projects.getIamPolicy`, `serviceusage.services.use` on the project and `secretmanager.secrets.getIamPolicy` on the secret.
+Setup binds the operator's certificate role using an IAM condition restricted to the dedicated secret and its versions. Setup also grants `heartwoodCertificatePolicyManager`, with only `secretmanager.secrets.getIamPolicy` and `secretmanager.secrets.setIamPolicy`, conditional on that exact secret. An administrator or operator uses that policy access to manage the renewal workload's separate grant on the secret. Do not grant the workload access while qualification fixtures exist.
+The operator also needs `resourcemanager.projects.get`, `resourcemanager.projects.getIamPolicy` and `serviceusage.services.use` on the project.
 For trusted service, qualification and projects with Secret Manager enabled, the command checks the workload’s direct project and secret grants.
 Check inherited access, the custom role definition and permission changes that are still propagating separately.
 The command refuses trusted deployment while the qualification binding exists.
@@ -169,10 +170,15 @@ Never print the payload or key.
 
 Use `--staging-certificate` for tests.
 It selects a separate Certificate and Secret and omits the renewal writer.
-Before switching to fixtures, verify the saved copy, revoke the workload grant and remove the trusted installation.
+Before switching to fixtures, verify the saved copy and remove the trusted installation using the deployment tool. With the operator credentials, set the workload access for the next installation while no cluster exists:
+
+```bash
+python3 reference-platform/tools/gke_tls_access.py --project PROJECT --mode fixtures
+```
+
+The command shows the exact policy change and checks the complete project cluster inventory before updating it. It refuses an existing cluster. Use `--mode trusted` on an empty project before a trusted installation, after confirming that fixture and qualification access is gone. It changes only the exact workload's certificate role on the dedicated secret. Review inherited and alternate access separately.
 The chart refuses a trusted certificate with the cluster test fixtures or the synthetic model. A cluster administrator can act as a workload in its namespaces.
-Keep the grant revoked throughout qualification, including cluster recreation under the same name.
-Remove the qualification binding and verify that its identity no longer has access before restoring the workload grant on a clean trusted installation.
+Keep the workload grant revoked throughout qualification, including cluster recreation under the same name.
 
 ## GPU Nodes
 
@@ -488,7 +494,7 @@ To return a running platform to a backup, remove the deployment with `--keep-bac
 
 Whoever can restore a backup into a cluster administers that platform and reads its data: the backup holds the Keycloak database with its credentials and signing keys, the LiteLLM master key and virtual keys, the key of the platform CA, the actor key, the researcher identifier key and the operator's Secrets of `heartwood-platform`.
 Access to backups is access to the roles of Backup for GKE in the project.
-Grant `roles/gkebackup.admin`, `roles/gkebackup.backupAdmin` and `roles/gkebackup.restoreAdmin` only to those who operate the deployment; `setup` without `--backup` removes the operator's `roles/gkebackup.admin`.
+Grant `roles/gkebackup.admin`, `roles/gkebackup.backupAdmin` and `roles/gkebackup.restoreAdmin` only to those who operate the deployment; `setup --no-backup` removes the operator's `roles/gkebackup.admin`.
 Backups are encrypted at rest with keys that Google manages, and Backup for GKE stores them in a project that Google manages, so they do not appear among the project's disk snapshots.
 
 ## Remove
@@ -558,10 +564,23 @@ It then:
 - creates the state bucket `gs://PROJECT-heartwood-state` in `us-central1` with object versioning, uniform bucket-level access and public access prevention;
 - sets up the spend limit described below;
 - grants the operator `roles/gkebackup.viewer`, with which the cost check and a removal list the backup plans and backups of the project;
-- with `--backup`, enables the Backup for GKE API and grants the operator `roles/gkebackup.admin`, which a deployment with [backups](#backup-and-restore) needs; without `--backup`, it removes that role of the operator;
+- with `--backup`, enables the Backup for GKE API and grants the operator `roles/gkebackup.admin`, which a deployment with [backups](#backup-and-restore) needs; with `--no-backup`, it removes that role of the operator; omitting either flag preserves the existing grant;
 - with `--dns-zone ZONE`, grants the operator `roles/dns.admin` on that Cloud DNS managed zone, and removes a binding of that role for the operator on the project; a signed-in account that is not Owner and holds neither `roles/dns.admin` nor `roles/iam.securityAdmin` on the project receives `roles/dns.admin`, which setting the zone's IAM policy needs;
+- with `--dns-zone-domain DOMAIN`, creates or verifies the public managed zone and prints the authoritative nameservers for delegation;
+- with `--public-tls`, prepares the retained certificate store and scoped operator roles;
+- with `--provider-client-secret SECRET`, prepares the credential's secret container and scope-restricted operator accessor;
 - with `--deployment ENVIRONMENT`, prepares [deployments from GitHub](#deployments-from-github);
 - with `--qualification`, prepares the [GKE qualification from GitHub](#gke-qualification-from-github).
+
+For a public development installation, supply the managed zone, console hostname and existing institutional client registration's secret name in one setup:
+
+```bash
+python3 reference-platform/tools/gke_project.py setup --project PROJECT \
+    --dns-zone ZONE --dns-zone-domain example.org --dns-name dev.example.org \
+    --public-tls --provider-client-secret PROVIDER_SECRET --deployment dev
+```
+
+The institution must delegate the zone if it is new, register the client and issue the credential. Add the credential to the named Secret Manager secret before deployment, without exposing its value. Use `--github-variable-dir DIRECTORY` with an existing output directory to export the nonsecret cloud-derived variables for each selected environment. After approval of the environment protections and the file contents, apply each file through GitHub's environment-variable interface, for example `gh variable set --env dev --env-file DIRECTORY/dev.env --repo SchmiedmayerLab/heartwood`. Qualification model profiles and credential provisioning remain separate. Setup makes no GitHub changes. Retain the store and state across cluster removal.
 
 The command lists every account, grant and resource it will add before it asks.
 It adds missing bindings, enables disabled APIs and creates resources that do not exist.
@@ -580,6 +599,8 @@ With `--qualification`, a further line states whether the qualification's GitHub
 | `heartwood-operator` | `roles/resourcemanager.projectIamAdmin`, with a condition that allows granting and revoking only `roles/container.defaultNodeServiceAccount` | Project |
 | `heartwood-operator` | `roles/pubsub.publisher`, to publish a test notification, with the spend limit only | Project |
 | `heartwood-operator` | `roles/dns.admin`, with `--dns-zone` only | The managed zone `ZONE` |
+| `heartwood-operator` | `heartwoodCertificate` and `heartwoodCertificatePolicyManager`, with `--public-tls` | Conditional access to the dedicated TLS secret |
+| `heartwood-operator` | `roles/secretmanager.secretAccessor`, with `--provider-client-secret` | Conditional access to the named provider secret |
 | `heartwood-operator` | `roles/gkebackup.viewer`, and `roles/gkebackup.admin` with `--backup` only | Project |
 | Signed-in account | `roles/iam.serviceAccountTokenCreator`, without `--encrypt-to` | `heartwood-operator` |
 | Signed-in account | `roles/pubsub.admin` and `roles/run.admin` with the spend limit, `roles/iam.serviceAccountAdmin` for the bindings on service accounts, and `roles/dns.admin` with `--dns-zone` for the zone's IAM policy, when it is not Owner | Project |
@@ -590,16 +611,18 @@ With `--qualification`, a further line states whether the qualification's GitHub
 | `heartwood-deployment` | `roles/run.invoker`, as the only member of that role in the function's own policy | The function `heartwood-deployment` |
 | `heartwood-deployment-function` | The custom role `heartwoodDeploymentFunction` with `container.clusters.get` and `container.clusters.connect` | Project |
 | `heartwood-deployment-build` | `roles/cloudbuild.builds.builder` | Project |
-| Signed-in account | `roles/iam.workloadIdentityPoolAdmin`, `roles/iam.roleAdmin` and `roles/run.admin` with `--deployment`, when it is not Owner | Project |
+| Signed-in account | `roles/iam.workloadIdentityPoolAdmin` and `roles/run.admin` with `--deployment`, when it is not Owner | Project |
 | Tokens of the workload identity pool `github` with the environment `gke-qualification` | `roles/iam.workloadIdentityUser`, with `--qualification` | `heartwood-qualification` |
 | `heartwood-qualification` | The custom role `heartwoodQualification` with `container.clusters.get` and `container.clusters.connect`, with `--qualification` | Project |
 | `heartwood-qualification` | `roles/artifactregistry.writer`, with `--qualification` | The repository `heartwood-qualification` |
 | `heartwood-reference-nodes`, the nodes' service account that OpenTofu creates | `roles/artifactregistry.reader`, with `--qualification` | The repository `heartwood-qualification` |
-| Signed-in account | `roles/iam.workloadIdentityPoolAdmin`, `roles/iam.roleAdmin` and `roles/artifactregistry.admin` with `--qualification`, when it is not Owner | Project |
+| Signed-in account | `roles/iam.workloadIdentityPoolAdmin` and `roles/artifactregistry.admin` with `--qualification`, when it is not Owner | Project |
+
+If a selected setup feature needs to create or update a custom role and the signed-in account is not Owner, setup checks and grants missing `roles/iam.roleAdmin` to that account. Exact matching roles are reused.
 
 With its own roles, the operator can create and change clusters, node pools, VMs, networks, disks and load balancers, create service accounts, enable APIs, read logs, and list, read and write objects in the OpenTofu state bucket.
-Setup preserves pre-existing unconditional grants. On an existing project, verify state access under the condition and remove any broader storage grants separately.
-Its own roles let it grant and revoke only the GKE node role on the project, and they do not let it grant other project roles, create or delete buckets, change DNS zones other than the zone of `--dns-zone`, or change billing.
+Setup replaces the operator's unconditional project-wide DNS grant with the managed-zone grant and removes unconditional backup management when explicitly requested with `--no-backup`. It reports other legacy unconditional storage, IAM and secret grants for separate cleanup after verifying scoped access.
+Its own conditional Project IAM Admin grant lets it grant and revoke only the GKE node role on the project. With public TLS setup it may manage the policy of the dedicated certificate secret. Its other roles do not let it grant other project roles, create or delete buckets, change DNS zones other than the zone of `--dns-zone`, or change billing.
 These limits apply to the operator's own roles only.
 Service Account Admin and Service Account User on the project let the operator act as every service account of the project and use that account's roles, so its effective access includes the roles of all service accounts in the project.
 In many projects, the Compute Engine default service account holds Editor, and the operator can then use Editor through it.
@@ -641,6 +664,7 @@ It ends with the values for the variables of the GitHub environment:
 | `WORKLOAD_IDENTITY_PROVIDER` | The resource name of the provider, `projects/NUMBER/locations/global/workloadIdentityPools/github/providers/heartwood` |
 | `DEPLOYMENT_SERVICE_ACCOUNT` | `heartwood-deployment@PROJECT.iam.gserviceaccount.com` |
 | `DEPLOYMENT_FUNCTION_URL` | The address of the function |
+| `CONSOLE_URL` | The public console URL, printed when `--dns-name` is supplied |
 
 A run without `--deployment` leaves this setup as it is.
 The function runs the source of the commit from which it was set up, with that commit's list of published images.

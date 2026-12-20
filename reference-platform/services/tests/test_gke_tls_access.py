@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import importlib
+from typing import Any
 from unittest.mock import Mock, call
 
 import pytest
@@ -187,3 +188,144 @@ def test_qualification_has_only_its_project_role(trusted: bool, index: int) -> N
     )
     with pytest.raises(gke_project.SetupError, match="qualification account"):
         access.check_access(_PROJECT, Mock(side_effect=policies), trusted=trusted)
+
+
+def test_prepare_access_grants_only_the_exact_workload_between_installations() -> None:
+    before: dict[str, Any] = {
+        "etag": "prior",
+        "bindings": [{"role": _ROLE, "members": [_OPERATOR]}],
+    }
+    after = {"etag": "new", "bindings": [_GRANT]}
+    api = Mock(
+        side_effect=[
+            _DESCRIPTION,
+            {},
+            before,
+            _DESCRIPTION,
+            {},
+            before,
+            {},
+            _DESCRIPTION,
+            {},
+            after,
+        ]
+    )
+    access.prepare_access(_PROJECT, api, lambda: True, lambda _: True, trusted=True)
+    assert (
+        call("POST", _SECRET + ":setIamPolicy", {"policy": {**before, "bindings": [_GRANT]}})
+        in api.call_args_list
+    )
+    assert before["bindings"][0]["members"] == [_OPERATOR]
+
+
+def test_prepare_access_revokes_only_the_exact_workload() -> None:
+    other = {"role": "roles/viewer", "members": [_OPERATOR]}
+    before = {"etag": "prior", "bindings": [_GRANT, other]}
+    after = {"etag": "new", "bindings": [{"role": _ROLE, "members": [_OPERATOR]}, other]}
+    api = Mock(
+        side_effect=[
+            _DESCRIPTION,
+            {},
+            before,
+            _DESCRIPTION,
+            {},
+            before,
+            {},
+            _DESCRIPTION,
+            {},
+            after,
+        ]
+    )
+    access.prepare_access(_PROJECT, api, lambda: True, lambda _: True, trusted=False)
+    assert (
+        call(
+            "POST", _SECRET + ":setIamPolicy", {"policy": {**before, "bindings": after["bindings"]}}
+        )
+        in api.call_args_list
+    )
+
+
+def test_prepare_access_refuses_existing_cluster_or_changed_inventory() -> None:
+    api = Mock()
+    with pytest.raises(gke_project.SetupError, match="empty project"):
+        access.prepare_access(_PROJECT, api, lambda: False, lambda _: True, trusted=True)
+    api.assert_not_called()
+    policy = {"etag": "old", "bindings": []}
+    api = Mock(side_effect=[_DESCRIPTION, {}, policy, _DESCRIPTION, {}, policy])
+    with pytest.raises(gke_project.SetupError, match="inventory changed"):
+        access.prepare_access(
+            _PROJECT, api, Mock(side_effect=[True, False]), lambda _: True, trusted=True
+        )
+    assert len(api.call_args_list) == 6
+
+
+def test_prepare_access_does_not_write_when_denied_or_policy_changed() -> None:
+    before = {"etag": "prior", "bindings": []}
+    api = Mock(side_effect=[_DESCRIPTION, {}, before])
+    access.prepare_access(_PROJECT, api, lambda: True, lambda _: False, trusted=True)
+    assert len(api.call_args_list) == 3
+    api = Mock(
+        side_effect=[_DESCRIPTION, {}, before, _DESCRIPTION, {}, {"etag": "new", "bindings": []}]
+    )
+    with pytest.raises(gke_project.SetupError, match="policy changed"):
+        access.prepare_access(_PROJECT, api, lambda: True, lambda _: True, trusted=True)
+    assert len(api.call_args_list) == 6
+
+
+@pytest.mark.parametrize("condition", [None, {}, {"expression": ""}])
+def test_prepare_access_rejects_malformed_conditional_binding(condition: object) -> None:
+    policy = {
+        "etag": "old",
+        "bindings": [
+            {"role": _ROLE, "members": [_OPERATOR], "condition": condition},
+        ],
+    }
+    api = Mock(side_effect=[_DESCRIPTION, {}, policy])
+    with pytest.raises(gke_project.SetupError):
+        access.prepare_access(_PROJECT, api, lambda: True, lambda _: True, trusted=True)
+    assert len(api.call_args_list) == 3
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"missingZones": ["us-central1-a"]},
+        {"clusters": None},
+        {"missingZones": None},
+        {"unexpected": []},
+    ],
+)
+def test_empty_project_rejects_incomplete_cluster_inventory(response: dict[str, object]) -> None:
+    with pytest.raises(gke_project.SetupError):
+        access.project_empty(_PROJECT, Mock(return_value=response))
+
+
+def test_second_complete_cluster_inventory_is_the_last_read_before_policy_write() -> None:
+    before = {"etag": "prior", "bindings": []}
+    after = {"etag": "new", "bindings": [{"role": _ROLE, "members": [_WORKLOAD]}]}
+    inventory = f"https://container.googleapis.com/v1/projects/{_PROJECT}/locations/-/clusters"
+    api = Mock(
+        side_effect=[
+            {},
+            _DESCRIPTION,
+            {},
+            before,
+            _DESCRIPTION,
+            {},
+            before,
+            {},
+            {},
+            _DESCRIPTION,
+            {},
+            after,
+        ]
+    )
+    access.prepare_access(
+        _PROJECT, api, lambda: access.project_empty(_PROJECT, api), lambda _: True, trusted=True
+    )
+    assert api.call_args_list[7] == call("GET", inventory, None)
+    assert api.call_args_list[8] == call(
+        "POST",
+        _SECRET + ":setIamPolicy",
+        {"policy": {"etag": "prior", "bindings": after["bindings"]}},
+    )
