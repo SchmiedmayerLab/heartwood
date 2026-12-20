@@ -88,6 +88,27 @@ run "cluster" {
   }
 
   assert {
+    condition = alltrue([
+      for pool in [google_container_node_pool.system, google_container_node_pool.gpu] :
+      pool.node_config[0].kubelet_config[0].pod_pids_limit == 4096
+    ])
+    error_message = "The kubelet of every node pool must limit the processes of each pod."
+  }
+
+  assert {
+    condition = alltrue([
+      for pool in [google_container_node_pool.system, google_container_node_pool.gpu] :
+      pool.node_config[0].image_type == "UBUNTU_CONTAINERD"
+    ])
+    error_message = "Every node pool must use the Ubuntu node image, whose kernel has Landlock."
+  }
+
+  assert {
+    condition     = google_container_cluster.platform.addons_config[0].dns_cache_config[0].enabled == false
+    error_message = "NodeLocal DNSCache must be off, because the network policies allow DNS to kube-dns pods."
+  }
+
+  assert {
     condition     = length(google_container_node_pool.system.node_config[0].taint) == 0
     error_message = "The system pool must not taint its nodes."
   }
@@ -101,4 +122,14 @@ run "cluster" {
     ])
     error_message = "The configuration must not create or read service account keys."
   }
+}
+
+run "pod_pids_limit_range" {
+  command = plan
+
+  variables {
+    pod_pids_limit = 512
+  }
+
+  expect_failures = [var.pod_pids_limit]
 }

@@ -30,7 +30,8 @@ from heartwood_platform.control.gateway_certificates import (
 )
 from test_chart import _CHART, _TEMPLATE, _named
 
-_NOW = datetime(2026, 11, 19, 12, 0, tzinfo=UTC)
+# The current time, since openssl verifies the issued certificates at the current time.
+_NOW = datetime.now(UTC).replace(microsecond=0)
 _SESSION = "0123456789abcdef"
 _NAMES = [
     f"hw-gw-{_SESSION}.hw-gateways.heartwood-sessions.svc",

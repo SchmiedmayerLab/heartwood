@@ -24,3 +24,10 @@ gpu:
   nodeSelector:
     cloud.google.com/gke-accelerator: nvidia-l4
     cloud.google.com/gke-spot: "true"
+
+control:
+  gateways:
+    # GKE adds this annotation to every new Service of a VPC-native cluster. It takes
+    # effect only for a Service that an Ingress names.
+    clusterServiceAnnotations:
+      cloud.google.com/neg: '{"ingress":true}'

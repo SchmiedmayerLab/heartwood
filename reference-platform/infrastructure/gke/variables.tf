@@ -35,7 +35,7 @@ variable "cluster_name" {
 variable "system_machine_type" {
   description = "Machine type of the system node pool."
   type        = string
-  default     = "e2-standard-4"
+  default     = "t2d-standard-8"
 }
 
 variable "system_node_count_max" {
@@ -54,4 +54,15 @@ variable "gpu_node_count_max" {
   description = "Upper bound of the GPU node pool autoscaler. The pool scales from zero."
   type        = number
   default     = 1
+}
+
+variable "pod_pids_limit" {
+  description = "Maximum number of processes in one pod, which the kubelet enforces on every node."
+  type        = number
+  default     = 4096
+
+  validation {
+    condition     = var.pod_pids_limit >= 1024 && var.pod_pids_limit <= 4194304 && floor(var.pod_pids_limit) == var.pod_pids_limit
+    error_message = "pod_pids_limit must be a whole number from 1024 to 4194304, the range GKE accepts."
+  }
 }

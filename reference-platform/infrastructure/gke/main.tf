@@ -76,6 +76,15 @@ resource "google_container_cluster" "platform" {
     workload_pool = "${var.project_id}.svc.id.goog"
   }
 
+  # The platform's network policies allow DNS to the pods labelled k8s-app=kube-dns.
+  # With NodeLocal DNSCache, queries go to the cache's pods, which carry another label,
+  # so a pod under an egress policy cannot resolve names.
+  addons_config {
+    dns_cache_config {
+      enabled = false
+    }
+  }
+
   release_channel {
     channel = "REGULAR"
   }
@@ -111,12 +120,19 @@ resource "google_container_node_pool" "system" {
   }
 
   node_config {
-    machine_type    = var.system_machine_type
+    machine_type = var.system_machine_type
+    # The sandbox needs Landlock, which the kernel of Container-Optimized OS does not have.
+    image_type      = "UBUNTU_CONTAINERD"
     service_account = google_service_account.nodes.email
     oauth_scopes    = ["https://www.googleapis.com/auth/cloud-platform"]
 
     workload_metadata_config {
       mode = "GKE_METADATA"
+    }
+
+    # The kubelet limits the processes of each pod; GKE sets no limit by default.
+    kubelet_config {
+      pod_pids_limit = var.pod_pids_limit
     }
 
     shielded_instance_config {
@@ -148,7 +164,9 @@ resource "google_container_node_pool" "gpu" {
   }
 
   node_config {
-    machine_type    = var.gpu_machine_type
+    machine_type = var.gpu_machine_type
+    # The sandbox needs Landlock, which the kernel of Container-Optimized OS does not have.
+    image_type      = "UBUNTU_CONTAINERD"
     spot            = true
     service_account = google_service_account.nodes.email
     oauth_scopes    = ["https://www.googleapis.com/auth/cloud-platform"]
@@ -172,6 +190,11 @@ resource "google_container_node_pool" "gpu" {
 
     workload_metadata_config {
       mode = "GKE_METADATA"
+    }
+
+    # The kubelet limits the processes of each pod; GKE sets no limit by default.
+    kubelet_config {
+      pod_pids_limit = var.pod_pids_limit
     }
 
     shielded_instance_config {

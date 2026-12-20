@@ -1,0 +1,1145 @@
+# This source file is part of the Heartwood open-source project
+#
+# SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+#
+# SPDX-License-Identifier: MIT
+
+"""Tests of the GKE project setup and cost check against a fake gcloud and REST layer."""
+
+from __future__ import annotations
+
+import copy
+import importlib.util
+import io
+import json
+import sys
+import urllib.error
+from email.message import Message
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+
+_TOOLS = Path(__file__).resolve().parents[2] / "tools"
+_PROJECT = "synthetic-project"
+_NUMBER = "123456789012"
+_ACCOUNT = "operator@example.org"
+_CALLER = f"user:{_ACCOUNT}"
+_SUFFIX = f"@{_PROJECT}.iam.gserviceaccount.com"
+_OPERATOR_EMAIL = f"heartwood-operator{_SUFFIX}"
+_OPERATOR = f"serviceAccount:{_OPERATOR_EMAIL}"
+_LIMIT_EMAIL = f"heartwood-spend-limit{_SUFFIX}"
+_AGENT = f"serviceAccount:service-{_NUMBER}@gcp-sa-pubsub.iam.gserviceaccount.com"
+_TOKEN = "synthetic-access-token"
+_BILLING = "billingAccounts/000000-000000-000000"
+
+
+def _load() -> ModuleType:
+    specification = importlib.util.spec_from_file_location("gke_project", _TOOLS / "gke_project.py")
+    assert specification is not None
+    assert specification.loader is not None
+    module = importlib.util.module_from_spec(specification)
+    # Dataclasses look up their module while the module runs.
+    sys.modules["gke_project"] = module
+    specification.loader.exec_module(module)
+    return module
+
+
+gke_project = _load()
+
+
+def _flag(arguments: list[str], name: str) -> str:
+    prefix = f"--{name}="
+    return next(item.removeprefix(prefix) for item in arguments if item.startswith(prefix))
+
+
+def _condition(arguments: list[str]) -> dict[str, str] | None:
+    """Parse --condition as gcloud does, with an optional ^DELIMITER^ prefix."""
+    value = _flag(arguments, "condition")
+    if value == "None":
+        return None
+    delimiter = ","
+    if value.startswith("^"):
+        delimiter, _, value = value[1:].partition("^")
+    return dict(item.split("=", 1) for item in value.split(delimiter))
+
+
+class FakeProject:
+    """A project as gcloud and the REST APIs present it, with a record of every write."""
+
+    def __init__(self, roles: tuple[str, ...] = ("roles/editor",)) -> None:
+        self.enabled = {"serviceusage.googleapis.com", "storage.googleapis.com"}
+        self.policy: dict[str, Any] | None = {
+            "bindings": [
+                {"role": role, "members": [_CALLER]}
+                for role in (*roles, "roles/resourcemanager.projectIamAdmin")
+            ]
+        }
+        self.impersonated = ""
+        self.accounts: set[str] = set()
+        self.account_policies: dict[str, dict[str, Any]] = {}
+        self.bucket: dict[str, Any] | None = None
+        self.topics: set[str] = set()
+        self.function: dict[str, Any] | None = None
+        self.keys: list[str] = []
+        self.channels: list[dict[str, Any]] = []
+        self.budgets: list[dict[str, Any]] = [
+            {"name": f"{_BILLING}/budgets/other", "displayName": "other", "etag": "1"}
+        ]
+        self.page_size = 50
+        self.instances: list[dict[str, Any]] = []
+        self.clusters: list[dict[str, Any]] = []
+        self.calls: list[list[str]] = []
+        self.writes: list[tuple[str, ...]] = []
+        self.sleeps: list[float] = []
+        self.plain_keys: list[Path] = []
+        self.deploy_failures = 0
+        self.budget_failures = 0
+        self.channel_fails = False
+        self.encryption_fails = False
+        self.key_delete_fails = False
+        self.overrides: dict[str, Any] = {}
+        self.requests: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    # gcloud and openssl
+
+    def __call__(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        self.calls.append(arguments)
+        if arguments[0] == "openssl":
+            return self._openssl(arguments)
+        assert arguments[0] == "gcloud"
+        command = " ".join(arguments[1:4])
+        for prefix, result in self.overrides.items():
+            if command.startswith(prefix):
+                return result
+        for prefix, handler in self._handlers().items():
+            if command.startswith(prefix):
+                return handler(arguments[1:])
+        raise AssertionError(f"unexpected command {arguments}")
+
+    def _handlers(self) -> dict[str, Any]:
+        return {
+            "config get auth/impersonate_service_account": lambda _: self._ok(self.impersonated),
+            "auth list": lambda _: self._ok(_ACCOUNT + "\n"),
+            "auth print-access-token": lambda _: self._ok(_TOKEN + "\n"),
+            "projects describe": lambda _: self._json(
+                {"name": "Synthetic", "projectNumber": _NUMBER}
+            ),
+            "billing projects describe": lambda _: self._json(
+                {"billingAccountName": _BILLING, "billingEnabled": True}
+            ),
+            "services list": lambda _: self._ok("\n".join(sorted(self.enabled))),
+            "services enable": self._enable,
+            "compute instances list": lambda _: self._json(self.instances),
+            "container clusters list": lambda _: self._json(self.clusters),
+            "projects get-iam-policy": lambda _: (
+                self._json(self.policy) if self.policy is not None else self._fail("DENIED")
+            ),
+            "projects add-iam-policy-binding": self._bind_project,
+            "iam service-accounts describe": lambda a: self._exists(a[3] in self.accounts),
+            "iam service-accounts create": self._create_account,
+            "iam service-accounts get-iam-policy": lambda a: self._json(
+                self.account_policies.get(a[3], {})
+            ),
+            "iam service-accounts add-iam-policy-binding": self._bind_account,
+            "iam service-accounts keys": self._keys,
+            "storage buckets describe": lambda _: (
+                self._json(self.bucket) if self.bucket else self._fail("NOT_FOUND")
+            ),
+            "storage buckets create": self._create_bucket,
+            "storage buckets update": self._update_bucket,
+            "pubsub topics describe": lambda a: self._exists(a[3] in self.topics),
+            "pubsub topics create": self._create_topic,
+            "functions describe heartwood-spend-limit": lambda _: (
+                self._json(self.function) if self.function else self._fail("NOT_FOUND")
+            ),
+            "functions deploy heartwood-spend-limit": self._deploy,
+        }
+
+    @staticmethod
+    def _ok(stdout: str = "") -> Any:  # noqa: ANN401
+        return gke_project.Result(0, stdout, "")
+
+    @staticmethod
+    def _fail(stderr: str) -> Any:  # noqa: ANN401
+        return gke_project.Result(1, "", stderr)
+
+    def _json(self, value: Any) -> Any:  # noqa: ANN401
+        return self._ok(json.dumps(value))
+
+    def _exists(self, found: bool) -> Any:  # noqa: ANN401
+        return self._ok("{}") if found else self._fail("NOT_FOUND")
+
+    def _write(self, *entry: str) -> None:
+        self.writes.append(entry)
+
+    def _enable(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        services = arguments[3:]
+        self.enabled.update(services)
+        self._write("enable", *services)
+        return self._ok()
+
+    @staticmethod
+    def _add(policy: dict[str, Any], arguments: list[str]) -> tuple[str, str, str]:
+        member, role = _flag(arguments, "member"), _flag(arguments, "role")
+        condition = _condition(arguments)
+        binding: dict[str, Any] = {"role": role, "members": [member]}
+        if condition is not None:
+            assert set(condition) == {"title", "expression"}
+            binding["condition"] = condition
+        policy.setdefault("bindings", []).append(binding)
+        return member, role, condition["expression"] if condition else ""
+
+    def _bind_project(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        assert self.policy is not None
+        self._write("project binding", *self._add(self.policy, arguments))
+        return self._ok()
+
+    def _bind_account(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        policy = self.account_policies.setdefault(arguments[3], {"bindings": []})
+        self._write("account binding", arguments[3], *self._add(policy, arguments))
+        return self._ok()
+
+    def _create_account(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        self.accounts.add(f"{arguments[3]}{_SUFFIX}")
+        self._write("create account", arguments[3])
+        return self._ok()
+
+    def _keys(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        action = arguments[3]
+        if action == "list":
+            return self._ok("\n".join(self.keys))
+        if action == "create":
+            path = Path(arguments[4])
+            key_id = f"{len(self.writes) + 1:040x}"
+            key = {"type": "service_account", "private_key_id": key_id, "private_key": "plain key"}
+            path.write_text(json.dumps(key), encoding="utf-8")
+            self.plain_keys.append(path)
+            self.keys.append(key_id)
+            self._write("create key")
+            return self._ok()
+        assert action == "delete"
+        if self.key_delete_fails:
+            return self._fail("PERMISSION_DENIED")
+        self.keys.remove(arguments[4])
+        self._write("delete key", arguments[4])
+        return self._ok()
+
+    def _create_bucket(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        assert "--uniform-bucket-level-access" in arguments
+        assert "--public-access-prevention" in arguments
+        assert _flag(arguments, "location") == "us-central1"
+        self.bucket = {"uniform_bucket_level_access": True, "public_access_prevention": "enforced"}
+        self._write("create bucket", arguments[3])
+        return self._ok()
+
+    def _update_bucket(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        assert self.bucket is not None
+        if "--versioning" in arguments:
+            self.bucket["versioning_enabled"] = True
+        self._write("update bucket", *arguments[4:])
+        return self._ok()
+
+    def _create_topic(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        self.topics.add(arguments[3])
+        self._write("create topic", arguments[3])
+        return self._ok()
+
+    def _deploy(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        self._write("deploy")
+        assert _flag(arguments, "memory") == "512Mi"
+        if self.deploy_failures:
+            self.deploy_failures -= 1
+            return self._fail("build failed")
+        label = _flag(arguments, "update-labels").split("=", 1)
+        self.function = {"state": "ACTIVE", "labels": {label[0]: label[1]}}
+        return self._ok()
+
+    def _openssl(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        if arguments[1] == "x509":
+            return self._ok()
+        assert arguments[1:8] == [
+            "smime",
+            "-encrypt",
+            "-aes256",
+            "-binary",
+            "-outform",
+            "PEM",
+            "-in",
+        ]
+        self._write("encrypt")
+        if self.encryption_fails:
+            return self._fail("unable to load certificate")
+        assert (
+            json.loads(Path(arguments[8]).read_text(encoding="utf-8"))["private_key"] == "plain key"
+        )
+        Path(arguments[10]).write_text("encrypted key", encoding="utf-8")
+        return self._ok()
+
+    # REST, answering in the shape of the real services
+
+    def _server_budget(self, body: dict[str, Any], name: str) -> dict[str, Any]:
+        budget = copy.deepcopy(body)
+        budget["name"] = name
+        budget["etag"] = "2"
+        budget["budgetFilter"]["projects"] = [f"projects/{_NUMBER}"]
+        budget["budgetFilter"]["creditTypes"] = []
+        budget["amount"]["specifiedAmount"]["units"] = str(
+            budget["amount"]["specifiedAmount"]["units"]
+        )
+        for rule in budget["thresholdRules"]:
+            rule.setdefault("spendBasis", "CURRENT_SPEND")
+        budget["notificationsRule"]["enableProjectLevelRecipients"] = False
+        return budget
+
+    def api(self, method: str, url: str, body: dict[str, Any] | None) -> Any:  # noqa: ANN401
+        self.requests.append((method, url, body))
+        if url.startswith("https://monitoring.googleapis.com/"):
+            if self.channel_fails:
+                raise gke_project.SetupError("GET notificationChannels answered 403")
+            if method == "GET":
+                return {"notificationChannels": self.channels}
+            assert body is not None
+            channel = {**body, "name": f"projects/{_PROJECT}/notificationChannels/1"}
+            self.channels.append(channel)
+            self._write("create channel")
+            return channel
+        assert url.startswith(f"https://billingbudgets.googleapis.com/v1/{_BILLING}")
+        if method == "GET":
+            assert f"?scope=projects/{_PROJECT}" in url
+            start = int(url.split("pageToken=")[1]) if "pageToken=" in url else 0
+            page: dict[str, Any] = {"budgets": self.budgets[start : start + self.page_size]}
+            if start + self.page_size < len(self.budgets):
+                page["nextPageToken"] = str(start + self.page_size)
+            return page
+        assert body is not None
+        if self.budget_failures:
+            self.budget_failures -= 1
+            raise gke_project.SetupError(f"{method} budgets answered 400")
+        if method == "POST":
+            self.budgets.append(
+                self._server_budget(body, f"{_BILLING}/budgets/{len(self.budgets)}")
+            )
+            self._write("create budget")
+            return self.budgets[-1]
+        assert method == "PATCH"
+        name = url.removeprefix("https://billingbudgets.googleapis.com/v1/").split("?")[0]
+        assert url.endswith("?updateMask=amount,thresholdRules,notificationsRule")
+        index = next(i for i, item in enumerate(self.budgets) if item["name"] == name)
+        self.budgets[index] = self._server_budget(
+            {**self.budgets[index], **{key: body[key] for key in body if key != "budgetFilter"}},
+            name,
+        )
+        self._write("update budget", name)
+        return self.budgets[index]
+
+
+def _setup(
+    project: FakeProject,
+    lines: list[str] | None = None,
+    answer: str | None = "y",
+    environ: dict[str, str] | None = None,
+    **options: Any,  # noqa: ANN401
+) -> int:
+    output = lines if lines is not None else []
+    gcloud = gke_project.Gcloud(project, sleep=project.sleeps.append)
+    setup = gke_project.Setup(
+        gke_project.Options(project=_PROJECT, **options),
+        gcloud,
+        project.api,
+        lambda _prompt: answer,
+        output.append,
+        environ or {},
+    )
+    status: int = setup.run()
+    return status
+
+
+def _granted(project: FakeProject, member: str) -> set[str]:
+    return {
+        entry[2] for entry in project.writes if entry[0] == "project binding" and entry[1] == member
+    }
+
+
+def test_a_first_run_sets_everything_up_once_and_a_second_run_writes_nothing() -> None:
+    project = FakeProject()
+    lines: list[str] = []
+
+    assert _setup(project, lines) == 0
+
+    assert lines[-1] == "The spend limit of 1000 USD per month is active."
+    bindings = [entry for entry in project.writes if entry[0].endswith("binding")]
+    assert len(bindings) == len(set(bindings))
+    assert _granted(project, _OPERATOR) == {
+        *gke_project.OPERATOR_ROLES,
+        "roles/storage.objectAdmin",
+        "roles/resourcemanager.projectIamAdmin",
+        "roles/pubsub.publisher",
+    }
+    enabled = [entry for entry in project.writes if entry[0] == "enable"]
+    assert len(enabled) == 1
+    assert "storage.googleapis.com" not in enabled[0]
+    assert [entry[0] for entry in project.writes].count("deploy") == 1
+
+    project.writes.clear()
+    second: list[str] = []
+
+    assert _setup(project, second) == 0
+
+    assert project.writes == []
+    assert "The spend limit function is current." in second
+    assert second[-1] == "The spend limit of 1000 USD per month is active."
+
+
+def test_the_operator_may_grant_only_the_node_role_and_has_no_dns_or_bucket_admin() -> None:
+    project = FakeProject()
+
+    _setup(project)
+
+    iam = [
+        entry
+        for entry in project.writes
+        if entry[:3] == ("project binding", _OPERATOR, "roles/resourcemanager.projectIamAdmin")
+    ]
+    assert iam == [
+        (
+            "project binding",
+            _OPERATOR,
+            "roles/resourcemanager.projectIamAdmin",
+            "api.getAttribute('iam.googleapis.com/modifiedGrantsByRole', [])"
+            ".hasOnly(['roles/container.defaultNodeServiceAccount'])",
+        )
+    ]
+    granted = _granted(project, _OPERATOR)
+    assert "roles/dns.admin" not in granted
+    assert "roles/storage.admin" not in granted
+    assert "roles/storage.objectAdmin" in granted
+
+
+def test_setup_limits_object_access_to_state_even_during_migration() -> None:
+    project = FakeProject()
+    assert project.policy is not None
+    role = "roles/storage.objectAdmin"
+    broad = {"role": role, "members": [_OPERATOR]}
+    project.policy["bindings"].append(copy.deepcopy(broad))
+    bucket = f"projects/_/buckets/{_PROJECT}-heartwood-state"
+
+    assert _setup(project) == 0
+    assert broad in project.policy["bindings"]
+    expected = f"resource.name == '{bucket}' || resource.name.startsWith('{bucket}/objects/')"
+    assert [entry for entry in project.writes if role in entry] == [
+        ("project binding", _OPERATOR, role, expected)
+    ]
+    project.policy["bindings"].remove(broad)
+    project.writes.clear()
+    assert _setup(project) == 0
+    assert project.writes == []
+
+
+def test_the_pubsub_agent_is_bound_on_the_trigger_account_only() -> None:
+    project = FakeProject()
+
+    _setup(project)
+
+    assert (
+        "account binding",
+        _LIMIT_EMAIL,
+        _AGENT,
+        "roles/iam.serviceAccountTokenCreator",
+        "",
+    ) in (project.writes)
+    assert _granted(project, _AGENT) == set()
+
+
+def test_the_plan_lists_every_account_grant_and_resource_of_the_spend_limit() -> None:
+    project = FakeProject()
+    lines: list[str] = []
+
+    _setup(project, lines, answer="n")
+
+    plan = "\n".join(lines)
+    for expected in (
+        f"create the service account {_LIMIT_EMAIL}",
+        f"create the service account heartwood-spend-limit-build{_SUFFIX}",
+        f"grant roles/container.clusterAdmin to serviceAccount:{_LIMIT_EMAIL} on the project",
+        f"grant roles/compute.instanceAdmin.v1 to serviceAccount:{_LIMIT_EMAIL} on the project",
+        f"grant roles/run.invoker to serviceAccount:{_LIMIT_EMAIL} on the project",
+        "grant roles/cloudbuild.builds.builder to "
+        f"serviceAccount:heartwood-spend-limit-build{_SUFFIX} on the project",
+        f"grant roles/iam.serviceAccountTokenCreator to {_AGENT} on {_LIMIT_EMAIL}",
+        "create the Pub/Sub topic heartwood-spend-limit",
+        f"grant roles/iam.serviceAccountTokenCreator to {_CALLER} on {_OPERATOR_EMAIL}",
+        "limited to granting roles/container.defaultNodeServiceAccount",
+    ):
+        assert expected in plan
+
+
+def test_a_declined_confirmation_changes_nothing() -> None:
+    project = FakeProject()
+    lines: list[str] = []
+
+    assert _setup(project, lines, answer="n") == 0
+
+    assert project.writes == []
+    assert lines[-1] == "Stopped; nothing changed."
+
+
+def test_a_confirmation_without_input_changes_nothing_and_fails() -> None:
+    project = FakeProject()
+
+    assert _setup(project, answer=None) == 1
+
+    assert project.writes == []
+
+
+@pytest.mark.parametrize("source", ["environment", "configuration"])
+def test_setup_refuses_to_run_while_gcloud_impersonates(source: str) -> None:
+    project = FakeProject()
+    lines: list[str] = []
+    environ = {}
+    if source == "environment":
+        environ["CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT"] = _OPERATOR_EMAIL
+    else:
+        project.impersonated = _OPERATOR_EMAIL + "\n"
+
+    assert _setup(project, lines, environ=environ) == 1
+
+    assert project.writes == []
+    assert any(f"gcloud impersonates {_OPERATOR_EMAIL}" in line for line in lines)
+    assert lines[-1] == "Nothing changed; the spend limit was not checked."
+
+
+def test_a_caller_without_owner_receives_the_roles_for_the_limit_and_the_bindings() -> None:
+    project = FakeProject()
+
+    _setup(project)
+
+    assert _granted(project, _CALLER) == {
+        "roles/pubsub.admin",
+        "roles/run.admin",
+        "roles/iam.serviceAccountAdmin",
+    }
+
+
+def test_a_caller_with_a_key_and_no_limit_receives_no_roles(tmp_path: Path) -> None:
+    project = FakeProject()
+
+    _setup(project, budget=None, encrypt_to=tmp_path / "recipient.pem", output=tmp_path / "k.pem")
+
+    assert _granted(project, _CALLER) == set()
+
+
+def test_an_owner_receives_no_roles_also_when_the_policy_spells_the_member_differently() -> None:
+    project = FakeProject(roles=())
+    assert project.policy is not None
+    project.policy["bindings"].append(
+        {"role": "roles/owner", "members": ["user:Operator@Example.org"]}
+    )
+
+    _setup(project)
+
+    assert _granted(project, _CALLER) == set()
+
+
+def test_a_conditional_binding_does_not_satisfy_an_unconditional_grant() -> None:
+    project = FakeProject()
+    assert project.policy is not None
+    project.policy["bindings"].append(
+        {
+            "role": "roles/container.admin",
+            "members": [_OPERATOR],
+            "condition": {"title": "t", "expression": "request.time < timestamp('2030-01-01')"},
+        }
+    )
+
+    assert _setup(project) == 0
+
+    assert "roles/container.admin" in _granted(project, _OPERATOR)
+
+
+def test_setup_adds_the_node_grant_once_and_keeps_unconditional_iam_admin() -> None:
+    project = FakeProject()
+    assert project.policy is not None
+    broad = {"role": gke_project.IAM_ADMIN, "members": [_OPERATOR]}
+    project.policy["bindings"].append(copy.deepcopy(broad))
+
+    assert _setup(project) == 0
+    assert broad in project.policy["bindings"]
+    assert (
+        "project binding",
+        _OPERATOR,
+        gke_project.IAM_ADMIN,
+        gke_project.IAM_ADMIN_CONDITION,
+    ) in project.writes
+
+    project.writes.clear()
+    assert _setup(project) == 0
+    assert project.writes == []
+
+    # Simulate the project owner removing only the unconditional binding.
+    project.policy["bindings"].remove(broad)
+    assert _setup(project) == 0
+    assert project.writes == []
+
+
+def test_unreadable_caller_roles_are_shown_and_the_roles_planned() -> None:
+    project = FakeProject()
+    project.policy = None
+    lines: list[str] = []
+
+    _setup(project, lines, answer="n")
+
+    assert "Your roles:        not readable" in lines
+    assert f"  - grant roles/pubsub.admin to {_CALLER} on the project" in lines
+    assert f"  - grant roles/run.admin to {_CALLER} on the project" in lines
+
+
+def test_by_default_no_key_is_created_and_the_caller_may_impersonate() -> None:
+    project = FakeProject()
+    lines: list[str] = []
+
+    _setup(project, lines)
+
+    assert not any(
+        call[1:5] == ["iam", "service-accounts", "keys", "create"] for call in project.calls
+    )
+    assert (
+        "account binding",
+        _OPERATOR_EMAIL,
+        _CALLER,
+        "roles/iam.serviceAccountTokenCreator",
+        "",
+    ) in project.writes
+    assert f"  OpenTofu: export GOOGLE_IMPERSONATE_SERVICE_ACCOUNT={_OPERATOR_EMAIL}" in lines
+
+
+class _Response:
+    def __init__(self, body: bytes) -> None:
+        self.body = body
+
+    def __enter__(self) -> _Response:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        return None
+
+    def read(self) -> bytes:
+        return self.body
+
+
+def test_the_access_token_is_read_once_and_reaches_only_the_request_header() -> None:
+    project = FakeProject()
+    seen: list[Any] = []
+
+    def opener(request: Any, timeout: float) -> _Response:  # noqa: ANN401
+        assert timeout > 0
+        seen.append(request)
+        return _Response(b'{"budgets": []}')
+
+    api = gke_project.google_api(_PROJECT, gke_project.Gcloud(project), opener)
+
+    assert api("POST", "https://billingbudgets.googleapis.com/v1/x", {"a": 1}) == {"budgets": []}
+    assert api("GET", "https://billingbudgets.googleapis.com/v1/x", None) == {"budgets": []}
+
+    assert [call[1:3] for call in project.calls] == [["auth", "print-access-token"]]
+    for request in seen:
+        assert request.get_header("Authorization") == f"Bearer {_TOKEN}"
+        assert _TOKEN not in request.full_url
+    assert _TOKEN.encode() not in seen[0].data
+
+
+def test_an_http_error_message_does_not_contain_the_token() -> None:
+    project = FakeProject()
+
+    def opener(request: Any, timeout: float) -> _Response:  # noqa: ANN401
+        assert timeout > 0
+        raise urllib.error.HTTPError(
+            request.full_url, 403, "Forbidden", Message(), io.BytesIO(b'{"error": "denied"}')
+        )
+
+    api = gke_project.google_api(_PROJECT, gke_project.Gcloud(project), opener)
+
+    with pytest.raises(gke_project.SetupError) as raised:
+        api("GET", "https://billingbudgets.googleapis.com/v1/x", None)
+
+    assert "403" in str(raised.value)
+    assert _TOKEN not in str(raised.value)
+
+
+def test_a_budget_is_created_when_missing_and_other_budgets_stay() -> None:
+    project = FakeProject()
+
+    _setup(project, budget=750)
+
+    created = project.budgets[-1]
+    assert created["displayName"] == f"{_PROJECT} monthly"
+    assert created["amount"]["specifiedAmount"]["units"] == "750"
+    assert created["notificationsRule"]["disableDefaultIamRecipients"] is True
+    assert created["notificationsRule"]["monitoringNotificationChannels"] == [
+        f"projects/{_PROJECT}/notificationChannels/1"
+    ]
+    assert project.budgets[0] == {
+        "name": f"{_BILLING}/budgets/other",
+        "displayName": "other",
+        "etag": "1",
+    }
+    assert all(method != "PATCH" for method, _, _ in project.requests)
+
+
+def test_a_budget_of_the_same_name_is_updated_to_a_new_amount() -> None:
+    project = FakeProject()
+    _setup(project)
+    project.writes.clear()
+
+    assert _setup(project, budget=2000) == 0
+
+    budget_name = project.budgets[-1]["name"]
+    assert project.writes == [("update budget", budget_name)]
+    assert project.budgets[-1]["amount"]["specifiedAmount"]["units"] == "2000"
+    assert len(project.budgets) == 2
+
+
+def test_budget_accepts_project_id_and_default_month() -> None:
+    project = FakeProject()
+    _setup(project)
+    project.writes.clear()
+    project.budgets[-1]["budgetFilter"] = {
+        "projects": [f"projects/{_PROJECT}"],
+        "creditTypesTreatment": "EXCLUDE_ALL_CREDITS",
+        "services": [],
+        "labels": {},
+    }
+
+    assert _setup(project) == 0
+    assert project.writes == []
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"projects": []},
+        {"projects": ["projects/other"]},
+        {"projects": [f"projects/{_NUMBER}", "projects/other"]},
+        {"calendarPeriod": "YEAR"},
+        {"customPeriod": {"startDate": {"year": 2026, "month": 1, "day": 1}}},
+        {"creditTypesTreatment": "INCLUDE_ALL_CREDITS"},
+        {"creditTypes": ["PROMOTION"]},
+        {"services": ["services/compute"]},
+        {"labels": {"team": ["one"]}},
+        {"resourceAncestors": ["folders/123"]},
+        {"subaccounts": ["billingAccounts/123"]},
+    ],
+)
+def test_budget_with_different_scope_is_left_inactive_and_untouched(change: dict[str, Any]) -> None:
+    project = FakeProject()
+    _setup(project)
+    project.writes.clear()
+    scope = project.budgets[-1]["budgetFilter"]
+    if "customPeriod" in change:
+        del scope["calendarPeriod"]
+    scope.update(change)
+    lines: list[str] = []
+
+    assert _setup(project, lines, budget=2000) == 1
+    assert project.writes == []
+    assert "NOT active" in lines[-1]
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_budget_write_without_explicit_credit_exclusion_is_inactive(
+    monkeypatch: pytest.MonkeyPatch, existing: bool
+) -> None:
+    project = FakeProject()
+    if existing:
+        _setup(project)
+    server_budget = project._server_budget
+
+    def include_credits(body: dict[str, Any], name: str) -> dict[str, Any]:
+        budget = server_budget(body, name)
+        del budget["budgetFilter"]["creditTypesTreatment"]
+        return budget
+
+    monkeypatch.setattr(project, "_server_budget", include_credits)
+    lines: list[str] = []
+    assert _setup(project, lines, budget=2000) == 1
+    assert "NOT active" in lines[-1]
+
+
+def test_the_budget_is_found_on_a_later_page() -> None:
+    project = FakeProject()
+    _setup(project)
+    project.page_size = 1
+    project.writes.clear()
+
+    assert _setup(project) == 0
+
+    assert project.writes == []
+    pages = [url for method, url, _ in project.requests if "pageToken=1" in url]
+    assert pages
+
+
+def test_a_budget_that_is_refused_is_retried_and_leaves_the_limit_inactive() -> None:
+    project = FakeProject()
+    project.budget_failures = 4
+    lines: list[str] = []
+
+    assert _setup(project, lines) == 1
+
+    assert project.sleeps.count(30) == 3
+    assert lines[-1] == "The spend limit is NOT active; the command can be run again."
+    assert [entry[0] for entry in project.writes].count("deploy") == 1
+
+
+def test_a_budget_accepted_on_retry_activates_the_limit() -> None:
+    project = FakeProject()
+    project.budget_failures = 1
+    lines: list[str] = []
+
+    assert _setup(project, lines) == 0
+
+    assert project.sleeps.count(30) == 1
+    assert lines[-1] == "The spend limit of 1000 USD per month is active."
+
+
+def test_an_unknown_channel_keeps_the_channels_of_the_existing_budget() -> None:
+    project = FakeProject()
+    _setup(project)
+    project.channel_fails = True
+    project.writes.clear()
+
+    assert _setup(project, budget=1500) == 0
+
+    budget = project.budgets[-1]
+    assert budget["amount"]["specifiedAmount"]["units"] == "1500"
+    assert budget["notificationsRule"]["monitoringNotificationChannels"] == [
+        f"projects/{_PROJECT}/notificationChannels/1"
+    ]
+
+
+def test_an_unknown_channel_without_a_budget_fails_at_once() -> None:
+    project = FakeProject()
+    project.channel_fails = True
+    lines: list[str] = []
+
+    assert _setup(project, lines) == 1
+
+    assert 30 not in project.sleeps
+    assert not any(entry[0] == "create budget" for entry in project.writes)
+    assert any("No budget was created" in line for line in lines)
+    assert lines[-1] == "The spend limit is NOT active; the command can be run again."
+
+
+def test_the_encrypted_key_is_written_and_the_plain_key_removed(tmp_path: Path) -> None:
+    project = FakeProject()
+    output = tmp_path / "credentials.pem"
+
+    assert _setup(project, encrypt_to=tmp_path / "recipient.pem", output=output) == 0
+
+    assert output.read_text(encoding="utf-8") == "encrypted key"
+    assert project.plain_keys
+    assert not project.plain_keys[0].parent.exists()
+    assert not any(entry[1] == _OPERATOR_EMAIL for entry in project.writes if len(entry) > 1)
+
+
+def test_a_failed_encryption_deletes_the_new_key_and_removes_the_plain_key(
+    tmp_path: Path,
+) -> None:
+    project = FakeProject()
+    project.encryption_fails = True
+    output = tmp_path / "credentials.pem"
+    lines: list[str] = []
+
+    assert _setup(project, lines, encrypt_to=tmp_path / "recipient.pem", output=output) == 1
+
+    assert not output.exists()
+    assert not project.plain_keys[0].parent.exists()
+    assert project.keys == []
+    order = [entry[0] for entry in project.writes if "key" in entry[0] or entry[0] == "encrypt"]
+    assert order == ["create key", "encrypt", "delete key"]
+    deleted = [entry[1] for entry in project.writes if entry[0] == "delete key"]
+    assert any(line.endswith(f"The new key {deleted[0]} was deleted again.") for line in lines)
+    assert any("unable to load certificate" in line for line in lines)
+    # The spend limit was set up before the key, so the last line still reports it.
+    assert lines[-1] == "The spend limit of 1000 USD per month is active."
+
+
+def test_a_missing_output_directory_stops_before_any_change(tmp_path: Path) -> None:
+    project = FakeProject()
+    lines: list[str] = []
+
+    status = _setup(
+        project, lines, encrypt_to=tmp_path / "recipient.pem", output=tmp_path / "no" / "k.pem"
+    )
+
+    assert status == 1
+    assert project.writes == []
+    assert lines[-1] == "Nothing changed; the spend limit was not checked."
+
+
+def test_an_existing_key_is_kept_without_new_key(tmp_path: Path) -> None:
+    project = FakeProject()
+    _setup(project, encrypt_to=tmp_path / "recipient.pem", output=tmp_path / "first.pem")
+    project.writes.clear()
+
+    second = tmp_path / "second.pem"
+    assert _setup(project, encrypt_to=tmp_path / "recipient.pem", output=second) == 0
+
+    assert project.writes == []
+    assert not second.exists()
+
+
+def test_new_key_deletes_the_old_keys_after_the_new_one_is_written(tmp_path: Path) -> None:
+    project = FakeProject()
+    project.keys = ["old-1", "old-2"]
+    project.accounts.add(_OPERATOR_EMAIL)
+    output = tmp_path / "credentials.pem"
+
+    assert _setup(project, encrypt_to=tmp_path / "recipient.pem", output=output, new_key=True) == 0
+
+    order = [entry for entry in project.writes if "key" in entry[0] or entry[0] == "encrypt"]
+    assert order == [
+        ("create key",),
+        ("encrypt",),
+        ("delete key", "old-1"),
+        ("delete key", "old-2"),
+    ]
+    assert len(project.keys) == 1
+    assert output.exists()
+
+
+def test_the_function_is_redeployed_when_its_label_differs() -> None:
+    project = FakeProject()
+    _setup(project)
+    assert project.function is not None
+    project.function["labels"] = {"heartwood-source": "outdated"}
+    project.writes.clear()
+
+    _setup(project)
+
+    assert project.writes == [("deploy",)]
+
+
+def test_a_failed_deployment_leaves_the_spend_limit_inactive() -> None:
+    project = FakeProject()
+    project.deploy_failures = 3
+    lines: list[str] = []
+
+    assert _setup(project, lines) == 1
+
+    assert [entry[0] for entry in project.writes].count("deploy") == 3
+    assert project.sleeps.count(60) == 2
+    assert lines[-1] == "The spend limit is NOT active; the command can be run again."
+
+
+def test_a_deployment_that_succeeds_on_retry_activates_the_limit() -> None:
+    project = FakeProject()
+    project.deploy_failures = 1
+    lines: list[str] = []
+
+    assert _setup(project, lines) == 0
+
+    assert lines[-1] == "The spend limit of 1000 USD per month is active."
+
+
+def test_a_failure_before_the_limit_is_examined_says_it_was_not_checked() -> None:
+    project = FakeProject()
+    project.overrides["services enable"] = gke_project.Result(1, "", "PERMISSION_DENIED")
+    lines: list[str] = []
+
+    assert _setup(project, lines) == 1
+
+    assert lines[-1] == "The spend limit was not checked; the command can be run again."
+
+
+def test_without_a_budget_no_spend_limit_is_set_up() -> None:
+    project = FakeProject()
+    lines: list[str] = []
+
+    assert _setup(project, lines, budget=None) == 0
+
+    assert lines[-1] == "No spend limit was requested."
+    assert project.requests == []
+    assert project.topics == set()
+    assert all(not service.startswith("pubsub") for service in project.enabled)
+    assert _granted(project, _CALLER) == {"roles/iam.serviceAccountAdmin"}
+
+
+def test_an_existing_bucket_without_versioning_is_updated() -> None:
+    project = FakeProject()
+    project.bucket = {"uniform_bucket_level_access": True, "public_access_prevention": "enforced"}
+
+    _setup(project)
+
+    assert ("update bucket", "--versioning") in project.writes
+    assert not any(entry[0] == "create bucket" for entry in project.writes)
+
+
+def test_a_failure_before_the_confirmation_changes_nothing() -> None:
+    project = FakeProject()
+    project.enabled.add("compute.googleapis.com")
+    project.overrides["compute instances list"] = gke_project.Result(1, "", "PERMISSION_DENIED")
+    lines: list[str] = []
+
+    assert _setup(project, lines) == 1
+
+    assert project.writes == []
+    assert lines[-1] == "Nothing changed; the spend limit was not checked."
+
+
+def test_malformed_json_ends_with_a_message_and_the_status_line() -> None:
+    project = FakeProject()
+    project.overrides["projects describe"] = gke_project.Result(0, "{not json", "")
+    lines: list[str] = []
+
+    assert _setup(project, lines) == 1
+
+    assert "gcloud projects describe synthetic-project answered with malformed JSON" in lines
+    assert lines[-1] == "Nothing changed; the spend limit was not checked."
+
+
+def test_a_missing_command_is_reported_without_a_traceback() -> None:
+    result = gke_project.run_command(["heartwood-command-that-does-not-exist"])
+
+    assert result.returncode == 127
+    assert "not installed" in result.stderr
+
+    lines: list[str] = []
+    setup = gke_project.Setup(
+        gke_project.Options(project=_PROJECT),
+        gke_project.Gcloud(lambda _arguments: result),
+        FakeProject().api,
+        lambda _prompt: "y",
+        lines.append,
+        {},
+    )
+
+    assert setup.run() == 1
+    assert "not installed" in lines[0]
+    assert lines[-1] == "Nothing changed; the spend limit was not checked."
+
+
+def _instance(name: str, machine: str, status: str = "RUNNING", **extra: Any) -> dict[str, Any]:  # noqa: ANN401
+    return {
+        "name": name,
+        "machineType": f"https://compute.googleapis.com/compute/v1/projects/p/zones/us-central1-a/machineTypes/{machine}",
+        "zone": "https://compute.googleapis.com/compute/v1/projects/p/zones/us-central1-a",
+        "status": status,
+        **extra,
+    }
+
+
+def test_the_cost_estimate_adds_list_prices_and_reports_what_it_cannot_estimate() -> None:
+    clusters = [
+        {
+            "name": "heartwood-reference",
+            "location": "us-central1-a",
+            "nodePools": [
+                {"name": "system", "config": {"machineType": "e2-standard-4"}},
+                {"name": "gpu", "config": {"machineType": "g2-standard-8", "spot": True}},
+            ],
+        }
+    ]
+    node_labels = {
+        "goog-k8s-cluster-name": "heartwood-reference",
+        "goog-k8s-node-pool-name": "system",
+    }
+    instances = [
+        _instance("node", "e2-standard-4", labels=node_labels),
+        _instance("gpu", "g2-standard-8", scheduling={"provisioningModel": "SPOT"}),
+        _instance("stopped", "g2-standard-8", status="TERMINATED"),
+        _instance("unknown", "n2-standard-2"),
+    ]
+    disks = [
+        {
+            "name": "boot",
+            "sizeGb": "100",
+            "type": "x/diskTypes/pd-balanced",
+            "zone": "x/zones/us-central1-a",
+        },
+        {
+            "name": "data",
+            "sizeGb": "73",
+            "type": "x/diskTypes/pd-standard",
+            "zone": "x/zones/us-central1-a",
+        },
+        {
+            "name": "fast",
+            "sizeGb": "10",
+            "type": "x/diskTypes/pd-ssd",
+            "zone": "x/zones/us-central1-a",
+        },
+    ]
+    addresses = [
+        {"name": "ingress", "address": "203.0.113.1", "status": "IN_USE"},
+        {"name": "spare", "address": "203.0.113.2", "status": "RESERVED"},
+    ]
+    rules = [{"name": "gateway", "region": "x/regions/us-central1"}]
+
+    items = gke_project.estimate(clusters, instances, disks, addresses, rules)
+
+    hourly = {
+        item.description.split(" (")[0].strip(): item.hourly for item in items if item.counted
+    }
+    assert hourly == {
+        "Cluster heartwood-reference": 0.10,
+        "VM node": 0.134012,
+        "VM gpu": 0.510832,
+        "VM stopped": 0.0,
+        "VM unknown": None,
+        "Disk boot": pytest.approx(100 * 0.10 / 730),
+        "Disk data": pytest.approx(73 * 0.04 / 730),
+        "Disk fast": None,
+        "Address ingress": 0.005,
+        "Address spare": 0.01,
+        "Forwarding rule gateway": 0.025,
+    }
+    pools = [item.description for item in items if not item.counted]
+    assert pools == [
+        "  Node pool system: e2-standard-4, 1 node running",
+        "  Node pool gpu: g2-standard-8 spot, 0 nodes running",
+    ]
+
+
+def test_the_cost_check_prints_totals_and_the_latest_cost_line() -> None:
+    project = FakeProject()
+    project.enabled.update({"compute.googleapis.com", "container.googleapis.com"})
+    project.instances = [_instance("vm", "e2-standard-4"), _instance("other", "n2-standard-2")]
+    lines: list[str] = []
+    entry = {"timestamp": "2026-12-16T10:00:00Z", "textPayload": "Cost 12.5, budget 1000.0."}
+
+    def runner(arguments: list[str]) -> Any:  # noqa: ANN401
+        if arguments[1:3] == ["compute", "disks"] or arguments[1:3] == ["compute", "addresses"]:
+            return gke_project.Result(0, "[]", "")
+        if arguments[1:3] == ["compute", "forwarding-rules"]:
+            return gke_project.Result(0, "[]", "")
+        if arguments[1:3] == ["logging", "read"]:
+            return gke_project.Result(0, json.dumps([entry]), "")
+        return project(arguments)
+
+    assert gke_project.cost(_PROJECT, gke_project.Gcloud(runner), lines.append) == 0
+
+    assert "Total: 0.1340 USD per hour, 96.49 USD per 30 days." in lines
+    assert "Not estimated and not included: 1 resource." in lines
+    assert lines[-1] == "Spend limit function, 2026-12-16T10:00:00Z: Cost 12.5, budget 1000.0."
+    assert project.writes == []
+
+
+def test_a_new_key_that_cannot_be_deleted_is_reported_with_the_original_error(
+    tmp_path: Path,
+) -> None:
+    project = FakeProject()
+    project.encryption_fails = True
+    project.key_delete_fails = True
+    lines: list[str] = []
+
+    status = _setup(
+        project, lines, encrypt_to=tmp_path / "recipient.pem", output=tmp_path / "k.pem"
+    )
+
+    assert status == 1
+    assert len(project.keys) == 1
+    message = next(line for line in lines if "unable to load certificate" in line)
+    assert f"The new key {project.keys[0]} remains and must be deleted" in message
+    assert not any(line.startswith("Deleted the key") for line in lines)
+    assert not project.plain_keys[0].parent.exists()

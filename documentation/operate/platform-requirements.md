@@ -173,6 +173,8 @@ The cluster and its nodes:
 | A network plugin that enforces ingress and egress NetworkPolicy | The worker's network confinement is the driver's NetworkPolicies. The Kubernetes API does not report enforcement, so run a blocked-connection control with a reachable control on the cluster. |
 | The Agent Sandbox controller with the `sandboxes.agents.x-k8s.io` resource | The driver creates each sandbox as a Sandbox resource. |
 | A kubelet process limit for each pod (`podPidsLimit`) | A pod does not show a process limit, so admission cannot read one. |
+| Node kernels with Landlock ABI version 3 or newer: Linux 6.2 or later with Landlock enabled | The sandbox confines the worker's file access with Landlock; without it, the sandbox's worker does not start. |
+| Cluster DNS served by pods labelled `k8s-app=kube-dns` in `kube-system`, with no node-local DNS cache in the path | The platform's egress policies admit DNS only to those pods; through a node-local cache, a pod under these policies cannot resolve names. |
 | Nodes with cgroup v2 | The container runtime then gives each container a private cgroup namespace, which a pod does not show. |
 | The container runtime's default AppArmor profile or SELinux policy on every node | The pods carry no profile field; the `restricted` Pod Security level refuses an unconfined profile. |
 | A registry from which the nodes pull the worker image and the OpenShell supervisor and sandbox runtime images by digest | The manifest names the worker image as `image_repository` and `image_digest`, and admission compares the digest each container runs with the manifest. |
