@@ -24,7 +24,7 @@ from typing import Any
 
 import console
 import pytest
-from browser import Browser
+from browser import Browser, poll
 from console import CONSOLE
 from identity import (
     CONTROL,
@@ -85,6 +85,36 @@ def _served(browser: Browser) -> None:
 
 def _attributes(header: str) -> list[str]:
     return [item.strip() for item in header.split(";")[1:]]
+
+
+def test_the_gateway_retires_idle_console_connections(cluster: Cluster, pod: str) -> None:
+    def accepted() -> bool:
+        result = cluster.kubectl(
+            "get",
+            f"--namespace={PLATFORM}",
+            "backendtrafficpolicy.gateway.envoyproxy.io",
+            "heartwood-console",
+            "--output=json",
+        )
+        assert result.returncode == 0, result.stderr
+        policy = json.loads(result.stdout)
+        return any(
+            condition["type"] == "Accepted"
+            and condition["status"] == "True"
+            and condition["observedGeneration"] == policy["metadata"]["generation"]
+            for ancestor in policy.get("status", {}).get("ancestors", [])
+            for condition in ancestor.get("conditions", [])
+        )
+
+    poll("the console's upstream connection policy being accepted", accepted)
+    browser = Browser(cluster, pod, "researcher-one")
+    _served(browser)
+    # Reuse the route both within and beyond the console's keep-alive interval.
+    for idle_seconds in (2, 5, 6):
+        time.sleep(idle_seconds)
+        status, _, _ = console.fetch(browser, f"{CONSOLE}/healthz")
+        assert status == 200, status
+    console.sign_in(browser)
 
 
 def test_the_console_sets_host_only_cookies_and_its_security_headers(

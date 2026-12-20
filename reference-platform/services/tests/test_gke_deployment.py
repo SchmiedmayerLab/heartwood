@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import importlib
 import json
 import signal
@@ -937,7 +938,7 @@ def test_the_release_receives_the_cluster_facts_after_the_operators_values(tmp_p
     assert gateways["trustedProxySources"] == ["10.20.0.0/16"]
     assert gateways["gateway"] == {"create": True, "className": "heartwood"}
     assert gateways["dataPlane"]["namespace"] == "envoy-gateway-system"
-    assert "console" not in generated
+    assert generated["console"] == {"envoyBackendTrafficPolicy": True}
     assert "keycloak" not in generated
 
 
@@ -1592,7 +1593,7 @@ def test_a_dns_zone_adds_records_certificate_and_public_hosts(tmp_path: Path) ->
     assert cloud.index("apply --filename") < cloud.index("upgrade --install")
     assert cloud.index("upgrade --install") < cloud.index("certificate/heartwood-public")
     generated = json.loads(cloud.values[-1])
-    assert generated["console"] == {"host": "dev.example.org"}
+    assert generated["console"] == {"host": "dev.example.org", "envoyBackendTrafficPolicy": True}
     assert generated["keycloak"] == {"url": "https://id.dev.example.org"}
     gateways = generated["control"]["gateways"]
     assert gateways["sessionDomain"] == "sessions.dev.example.org"
@@ -1869,6 +1870,22 @@ def test_the_chart_renders_with_the_generated_cluster_values(tmp_path: Path) -> 
     assert gateway["spec"]["gatewayClassName"] == "heartwood"
     assert gateway["metadata"]["name"] == gke_deployment.GATEWAY
     assert "10.20.0.0/16" in output
+    (policy,) = [
+        item
+        for item in objects
+        if item["kind"] == "BackendTrafficPolicy"
+        and item["metadata"]["name"] == "heartwood-console"
+    ]
+    assert policy["spec"] == {
+        "targetRefs": [
+            {
+                "group": "gateway.networking.k8s.io",
+                "kind": "HTTPRoute",
+                "name": "heartwood-console",
+            }
+        ],
+        "timeout": {"http": {"connectionIdleTimeout": "3s"}},
+    }
 
 
 @pytest.mark.usefixtures("tls_store")
@@ -3419,6 +3436,31 @@ def test_a_rollout_refuses_a_cluster_whose_prerequisites_differ(tmp_path: Path) 
     assert "differ from the ones that gke_deployment.py deploy installed" in outcome["reason"]
     # The installed record stays as deploy wrote it.
     assert cloud.config_maps[_MARKER]["data"]["fingerprint"] == "sha256:" + "0" * 64
+
+
+def test_a_rollout_requires_an_operator_install_to_enable_the_console_policy(
+    tmp_path: Path,
+) -> None:
+    cloud = _installed(tmp_path)
+    cloud.release_values["console"].pop("envoyBackendTrafficPolicy", None)
+    # Recreate the fingerprint of an installation before the console's policy.
+    previous = hashlib.sha256(b"public-tls-store-v1\0")
+    for path in [
+        gke_deployment.CLUSTER_SCRIPTS / "prerequisites.sh",
+        gke_deployment.CLUSTER_SCRIPTS / "install-prerequisites.sh",
+        gke_deployment.CHART / "values-gke.yaml",
+        *sorted(gke_deployment.INFRASTRUCTURE.glob("*.tf")),
+    ]:
+        previous.update(str(path.relative_to(gke_deployment.ROOT)).encode() + b"\0")
+        previous.update(path.read_bytes() + b"\0")
+    fingerprint = f"sha256:{previous.hexdigest()}"
+    assert fingerprint != gke_deployment.cluster_fingerprint()
+    cloud.config_maps[_MARKER]["data"]["fingerprint"] = fingerprint
+    deployment, _ = _roll_out(cloud)
+    with pytest.raises(gke_deployment.RolloutRefusedError, match="run deploy with this commit"):
+        deployment.rollout()
+    assert _helm_steps_in_cluster(cloud) == []
+    assert cloud.config_maps[_MARKER]["data"]["fingerprint"] == fingerprint
 
 
 def test_a_rollout_refuses_a_cluster_without_the_record_of_a_deployment(tmp_path: Path) -> None:

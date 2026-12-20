@@ -42,7 +42,7 @@ def _console_objects(objects: list[dict[str, Any]]) -> set[tuple[str, str]]:
 
 @pytest.mark.parametrize("values", ["values-kind.yaml", "values-gke.yaml"])
 def test_every_installation_renders_the_console(values: str) -> None:
-    assert _console_objects(_render(values)) == {
+    expected = {
         ("ServiceAccount", "heartwood-console"),
         ("ConfigMap", "heartwood-console"),
         ("Service", "heartwood-console"),
@@ -53,6 +53,9 @@ def test_every_installation_renders_the_console(values: str) -> None:
         ("Secret", "heartwood-console-keycloak"),
         ("Secret", "heartwood-console-tls"),
     }
+    if values == "values-kind.yaml":
+        expected.add(("BackendTrafficPolicy", "heartwood-console"))
+    assert _console_objects(_render(values)) == expected
 
 
 def test_the_console_needs_its_host() -> None:
@@ -63,6 +66,29 @@ def test_the_console_needs_its_host() -> None:
     )
     assert result.returncode != 0
     assert "console.host must name the console's host" in result.stderr
+
+
+def test_the_reference_gateway_retires_idle_console_connections_first(
+    objects: list[dict[str, Any]],
+) -> None:
+    policy = _named(objects, "BackendTrafficPolicy", "heartwood-console")
+    assert policy["apiVersion"] == "gateway.envoyproxy.io/v1alpha1"
+    assert policy["spec"] == {
+        "targetRefs": [
+            {
+                "group": "gateway.networking.k8s.io",
+                "kind": "HTTPRoute",
+                "name": "heartwood-console",
+            }
+        ],
+        "timeout": {"http": {"connectionIdleTimeout": "3s"}},
+    }
+    route = _named(objects, "HTTPRoute", "heartwood-console")
+    assert route["spec"]["rules"][0]["timeouts"] == {"request": "90s"}
+
+
+def test_an_installation_with_another_gateway_has_no_envoy_policy() -> None:
+    assert ("BackendTrafficPolicy", "heartwood-console") not in _console_objects(_render())
 
 
 def test_the_console_holds_only_its_client_secret_and_serving_certificate(

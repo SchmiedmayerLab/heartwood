@@ -114,6 +114,8 @@ def _configure(
         log_config=None,
         ssl_certfile=tls.certificate_file,
         ssl_keyfile=tls.key_file,
+        # The reference console's Envoy upstream idle timeout is three seconds.
+        timeout_keep_alive=5,
     )
     config.load()
     if config.ssl is None:

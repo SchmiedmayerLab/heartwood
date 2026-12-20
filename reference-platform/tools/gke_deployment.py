@@ -268,9 +268,9 @@ def cluster_fingerprint() -> str:
     chart and the OpenTofu configuration. ``deploy`` records it, and ``rollout`` upgrades
     only a cluster whose record equals the digest of its own commit.
     """
-    # Existing installations need an operator deployment to configure the
-    # certificate project and check the workload's access before chart rollouts.
-    digest = hashlib.sha256(b"public-tls-store-v1\0")
+    # An operator deployment configures the certificate project and the console's
+    # Envoy policy. Rollouts reuse those values.
+    digest = hashlib.sha256(b"public-tls-store-v1;console-backend-policy-v1\0")
     sources = [
         CLUSTER_SCRIPTS / "prerequisites.sh",
         CLUSTER_SCRIPTS / "install-prerequisites.sh",
@@ -630,14 +630,17 @@ class Deployment:
             # The data plane connects to the gateways from the pod address range.
             "trustedProxySources": [outputs["pod_address_range"]],
         }
-        values: dict[str, Any] = {"control": {"gateways": gateways}}
+        values: dict[str, Any] = {
+            "control": {"gateways": gateways},
+            "console": {"envoyBackendTrafficPolicy": True},
+        }
         name = self.options.dns_name
         if name:
             gateways["sessionDomain"] = f"sessions.{name}"
             gateways["gateway"]["certificateSecret"] = self.certificate()["spec"]["secretName"]
             if not self.options.staging_certificate:
                 values["deployment"] = {"certificateProject": self.options.project}
-            values["console"] = {"host": name}
+            values["console"]["host"] = name
             values["keycloak"] = {"url": f"https://id.{name}"}
         return values
 

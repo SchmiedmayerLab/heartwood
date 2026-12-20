@@ -157,7 +157,7 @@ A certificate in its final third of validity or past expiry needs renewal.
 A running installation keeps its own Secret.
 The operator saves the current pair and checks it again before removing the cluster.
 Each trusted deployment and rollout runs the renewal Job and waits for it to confirm its permissions and the stored pair.
-Use the operator deployment to configure the certificate project before the first continuous rollout.
+Use the operator deployment to configure the certificate project and the console's Envoy connection policy before the first continuous rollout.
 
 The `heartwood-public-tls` CronJob checks every ten minutes and saves renewals.
 Each version contains one JSON object with the base64 values of `tls.crt` and `tls.key`.

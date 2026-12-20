@@ -94,6 +94,7 @@ researchers:
 # Gateway's data plane like the session hosts.
 console:
   host: console.sessions.heartwood.test
+  envoyBackendTrafficPolicy: true
 
 # The first researcher holds the administrator role.
 control:

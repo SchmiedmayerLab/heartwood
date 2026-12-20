@@ -213,6 +213,9 @@ console:
   # The listener of the Gateway to which the console's route attaches. With
   # control.gateways.gateway.create, the chart adds it to its Gateway for the host.
   listener: console
+  # The reference installations use Envoy Gateway. Retire idle upstream connections
+  # before the console closes them.
+  envoyBackendTrafficPolicy: false
   resources:
     requests:
       cpu: 50m
