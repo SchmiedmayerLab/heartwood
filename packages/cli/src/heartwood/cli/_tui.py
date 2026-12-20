@@ -958,6 +958,9 @@ class HeartwoodTerminalApp(App[None]):
             self._show_workspace_file(event.node.data)
 
     def _show_workspace_file(self, path: str) -> None:
+        # A selection event may already be queued when Textual removes the preview.
+        if not self.is_running:
+            return
         self._selected_file_path = path
         self._workspace_file_generation += 1
         generation = self._workspace_file_generation
@@ -1029,6 +1032,9 @@ class HeartwoodTerminalApp(App[None]):
             self._show_workspace_diff(path)
 
     def _show_workspace_diff(self, path: str) -> None:
+        # A selection event may already be queued when Textual removes the preview.
+        if not self.is_running:
+            return
         self._selected_change_path = path
         self._workspace_diff_generation += 1
         generation = self._workspace_diff_generation

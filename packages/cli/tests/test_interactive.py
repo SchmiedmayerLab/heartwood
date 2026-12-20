@@ -457,6 +457,39 @@ def test_terminal_activity_status_is_not_refreshed_during_shutdown(tmp_path: Pat
     assert refreshed
 
 
+def test_terminal_ignores_workspace_selections_during_shutdown(tmp_path: Path) -> None:
+    from textual import events
+    from textual.message import Message
+
+    gateway = SessionGateway(project=ProjectContext(tmp_path), env={})
+    app = HeartwoodTerminalApp(InteractiveSession(gateway, session_id="shutdown"))
+    handled: list[str] = []
+
+    def select_after_preview_is_removed(message: Message) -> None:
+        if not isinstance(message, events.Unmount):
+            return
+        if "file" not in handled and not app.default_screen.query("#file-preview"):
+            app._show_workspace_file("analysis.py")
+            handled.append("file")
+        if "diff" not in handled and not app.default_screen.query("#change-preview"):
+            app._show_workspace_diff("analysis.py")
+            handled.append("diff")
+
+    async def exercise() -> None:
+        async with app.run_test(message_hook=select_after_preview_is_removed) as pilot:
+            await _wait_for_tui(
+                pilot, lambda: app._projection is not None, description="first projection"
+            )
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        gateway.stop()
+    assert set(handled) == {"file", "diff"}
+    assert app._selected_file_path is None
+    assert app._selected_change_path is None
+
+
 def test_plain_workflow_setup_and_keyboard_stage_controls(tmp_path: Path) -> None:
     (tmp_path / "data sample.csv").write_text("x\n1\n")
     (tmp_path / "dictionary.json").write_text("{}")
