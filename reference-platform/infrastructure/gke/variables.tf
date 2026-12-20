@@ -66,3 +66,25 @@ variable "pod_pids_limit" {
     error_message = "pod_pids_limit must be a whole number from 1024 to 4194304, the range GKE accepts."
   }
 }
+
+variable "dns_zone" {
+  description = "Name of the Cloud DNS zone in the project that holds the platform's records and answers its certificate's DNS-01 challenges. Empty creates no records, service account or certificate."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.dns_zone == "" || var.dns_name != ""
+    error_message = "dns_zone needs dns_name."
+  }
+}
+
+variable "dns_name" {
+  description = "DNS name of the platform in dns_zone, without a trailing dot, such as dev.heartwood.example.org. The console answers at this name, sign-in at id. below it and each session at a host below sessions."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.dns_name == "" || can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?([.][a-z0-9]([a-z0-9-]*[a-z0-9])?)+$", var.dns_name))
+    error_message = "dns_name must be a lowercase DNS name with at least two labels and without a trailing dot."
+  }
+}

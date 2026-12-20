@@ -41,7 +41,7 @@ from identity import (
     request,
 )
 from kube import CONTROL as CONTROL_ACCOUNT
-from kube import Cluster
+from kube import Cluster, require_refusal, without_node_topology
 
 _ROUTES = "httproutes.gateway.networking.k8s.io"
 _POLICIES = "backendtlspolicies.gateway.networking.k8s.io"
@@ -49,7 +49,8 @@ _KINDS = ("pod", "persistentvolumeclaim", "service", _ROUTES, _POLICIES)
 _CONTROL_POD = "heartwood-control-0"
 # The interpreter of the platform services image.
 _PYTHON = "/opt/heartwood-platform/.venv/bin/python"
-# The chart's Gateway and the namespace and Service of its Envoy Gateway data plane on kind.
+# The chart's Gateway and the namespace and Service of its Envoy Gateway data plane, which
+# the cluster prerequisites install.
 _GATEWAY = "heartwood-sessions"
 _DATA_PLANE_NAMESPACE = "envoy-gateway-system"
 _DATA_PLANE = f"heartwood-sessions-gateway.{_DATA_PLANE_NAMESPACE}.svc.cluster.local"
@@ -373,10 +374,12 @@ def _as_control(cluster: Cluster, document: dict[str, Any]) -> tuple[int, str]:
     return result.returncode, result.stderr
 
 
-def _refused(cluster: Cluster, document: dict[str, Any], message: str) -> None:
+def _refused(
+    cluster: Cluster, document: dict[str, Any], message: str, cluster_refusal: str | None = None
+) -> None:
     returncode, refusal = _as_control(cluster, document)
     assert returncode != 0, "the object was admitted"
-    assert message in refusal, refusal
+    require_refusal(cluster, refusal, message, cluster_refusal=cluster_refusal)
 
 
 _ROUTE = "sends only that session's host"
@@ -384,6 +387,27 @@ _POLICY = "verifies that session's Service under the gateway's name"
 _SERVICE = "selects only that session's gateway pod"
 _ANNOTATED = "without annotations and changes none"
 _ANNOTATIONS = {"metadata.example/annotation": "x"}
+# GKE's webhook that parses the NEG annotation of a Service, and refuses a malformed value
+# before the platform's policy.
+_NEG = "cloud.google.com/neg"
+_NEG_WEBHOOK = 'admission webhook "neg-annotation.common-webhooks.networking.gke.io"'
+
+
+def changed_annotation_values(value: str) -> list[str]:
+    """Other values of a configured annotation, for the refusal of each.
+
+    A value that is a JSON object of flags also gets that object with each flag inverted,
+    which a cluster that parses the annotation admits, so that the platform's policy
+    decides it on every cluster.
+    """
+    values = ["changed"]
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        return values
+    if isinstance(parsed, dict) and parsed and all(isinstance(v, bool) for v in parsed.values()):
+        values.append(json.dumps({key: not flag for key, flag in parsed.items()}))
+    return values
 
 
 def test_routes_are_pinned_to_their_session(gateway: Server) -> None:
@@ -694,8 +718,12 @@ def test_a_service_may_carry_exactly_the_annotations_the_cluster_adds(gateway: S
     # An extra key beside them.
     _refused(cluster, annotated(service, {**configured, **_ANNOTATIONS}), _ANNOTATED)
     # Another value of a configured key.
-    for key in configured:
-        _refused(cluster, annotated(service, {**configured, key: "changed"}), _ANNOTATED)
+    for key, value in configured.items():
+        for changed in changed_annotation_values(value):
+            document = annotated(service, {**configured, key: changed})
+            # Only the malformed value may meet GKE's webhook first.
+            earlier = _NEG_WEBHOOK if (key, changed) == (_NEG, "changed") else None
+            _refused(cluster, document, _ANNOTATED, earlier)
     # Routes carry no annotations, also not those configured for Services.
     route = _json(cluster, f"--namespace={SESSIONS}", _ROUTES, gateway.name)
     spec = route["spec"]
@@ -734,10 +762,11 @@ def test_the_control_service_creates_only_gateway_pods_of_the_admitted_shape(
     spec["volumes"] = [v for v in spec["volumes"] if not v["name"].startswith("kube-api")]
     containers = [own(c) for c in spec["containers"]]
     init = [own(c) for c in spec["initContainers"]]
+    # The labels that the control service gave the pod, without those of its binding.
     metadata: dict[str, Any] = {
         "name": gateway.name,
         "namespace": SESSIONS,
-        "labels": running["metadata"]["labels"],
+        "labels": without_node_topology(running["metadata"]["labels"]),
     }
 
     def changed(**changes: Any) -> dict[str, Any]:  # noqa: ANN401

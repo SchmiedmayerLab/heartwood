@@ -53,6 +53,19 @@ _API_SERVER = ["--set-json", 'sessions.apiServer=[{"cidr":"10.96.0.1/32","port":
 _IMAGES += _API_SERVER + _STAND_INS
 _BASE = [*_TEMPLATE, *_STAND_INS]
 _TEMPLATE += _IMAGES
+# The brute-force settings of a new realm, with Keycloak 26.8's field names.
+_BRUTE_FORCE = {
+    "bruteForceProtected": True,
+    "permanentLockout": False,
+    "maxTemporaryLockouts": 0,
+    "bruteForceStrategy": "MULTIPLE",
+    "failureFactor": 5,
+    "waitIncrementSeconds": 60,
+    "maxFailureWaitSeconds": 900,
+    "maxDeltaTimeSeconds": 43200,
+    "quickLoginCheckMilliSeconds": 1000,
+    "minimumQuickLoginWaitSeconds": 60,
+}
 _FIXED_ROLES = {
     "heartwood-openshell-sandbox",
     "heartwood-openshell-peer",
@@ -448,6 +461,30 @@ def test_realm_import_holds_scopes_and_no_credential(objects: list[dict[str, Any
     # A command line token names only the audiences of its scopes, such as one project's
     # client, and no client of the default roles, which every gateway would refuse.
     assert clients["heartwood-cli"]["fullScopeAllowed"] is False
+
+
+def test_the_realm_locks_out_guessing_and_grants_no_password_tokens(
+    objects: list[dict[str, Any]],
+) -> None:
+    config = _named(objects, "ConfigMap", "keycloak-realm")
+    realm = json.loads(config["data"]["heartwood-realm.json"])
+    # A temporary lockout after five failures, growing to at most fifteen minutes.
+    assert {key: realm[key] for key in _BRUTE_FORCE} == _BRUTE_FORCE
+    # No client of the realm accepts the password grant; admin-cli is listed so that
+    # Keycloak does not create it with the grant.
+    clients = {client["clientId"]: client for client in realm["clients"]}
+    assert all(client.get("directAccessGrantsEnabled") is not True for client in clients.values())
+    admin_cli = clients["admin-cli"]
+    assert admin_cli["directAccessGrantsEnabled"] is False
+    assert (admin_cli["publicClient"], admin_cli["standardFlowEnabled"]) == (True, False)
+    # The other built-in clients are left to Keycloak, which creates them without the grant.
+    assert not {
+        "account",
+        "account-console",
+        "broker",
+        "realm-management",
+        "security-admin-console",
+    } & set(clients)
 
 
 def test_synthetic_researchers_keep_the_subjects_of_the_registry() -> None:

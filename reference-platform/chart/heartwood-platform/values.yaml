@@ -128,6 +128,10 @@ control:
       namespace: ""
       className: ""
       listener: https
+      # A kubernetes.io/tls Secret in the release namespace that every listener of the
+      # chart's Gateway presents instead of the certificate of the platform CA. It holds
+      # a certificate for *.<sessionDomain>, console.host and the host of keycloak.url.
+      certificateSecret: ""
     # The pods of the Gateway data plane, which alone reach a gateway's web port.
     dataPlane:
       namespace: ""
@@ -407,8 +411,11 @@ postgresql:
   storage: 2Gi
 
 keycloak:
-  # Public HTTPS URL of Keycloak and the base of every token issuer.
+  # Public HTTPS URL of Keycloak and the base of every token issuer, without a path.
   # Empty selects the in-cluster Service URL, served with the certificate of the platform CA.
+  # With a URL and control.gateways.gateway.create, the chart's Gateway serves its host,
+  # which lies outside control.gateways.sessionDomain, on port 443. Researcher
+  # identifiers derive from the issuer, so changing it separates earlier records.
   url: ""
   # Whether the realm verifies email addresses, which needs an SMTP server configured in
   # the realm. Changes after initial import must also be applied to the realm.

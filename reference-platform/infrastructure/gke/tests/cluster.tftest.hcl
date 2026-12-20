@@ -8,12 +8,13 @@
 # Google Cloud, so the test needs no credential and contacts no cloud provider.
 
 mock_provider "google" {
-  # The provider validates IAM members, so the mock gives the node service account the
-  # form of a real one.
+  # The provider validates IAM members and service account names, so the mock gives each
+  # service account the form of a real one.
   mock_resource "google_service_account" {
     defaults = {
       email  = "heartwood-reference-nodes@synthetic-project.iam.gserviceaccount.com"
       member = "serviceAccount:heartwood-reference-nodes@synthetic-project.iam.gserviceaccount.com"
+      name   = "projects/synthetic-project/serviceAccounts/heartwood-reference-nodes@synthetic-project.iam.gserviceaccount.com"
     }
   }
 }
@@ -109,8 +110,26 @@ run "cluster" {
   }
 
   assert {
+    condition     = output.pod_address_range == "10.20.0.0/16"
+    error_message = "The pod address range output must name the secondary range of the pods."
+  }
+
+  assert {
+    condition = (
+      google_compute_address.gateway.address_type == "EXTERNAL"
+      && google_compute_address.gateway.region == "us-central1"
+    )
+    error_message = "The Gateway data plane must have a reserved external address in the cluster's region."
+  }
+
+  assert {
     condition     = length(google_container_node_pool.system.node_config[0].taint) == 0
     error_message = "The system pool must not taint its nodes."
+  }
+
+  assert {
+    condition     = length(google_dns_record_set.platform) == 0 && length(google_service_account.dns01) == 0 && output.dns01_service_account == ""
+    error_message = "Without a DNS zone the configuration must create no records and no service account for DNS-01 challenges."
   }
 
   # The configuration is one module without child modules, so its files are the whole
@@ -132,4 +151,62 @@ run "pod_pids_limit_range" {
   }
 
   expect_failures = [var.pod_pids_limit]
+}
+
+run "dns_zone" {
+  command = plan
+
+  variables {
+    dns_zone = "heartwood"
+    dns_name = "dev.heartwood.example.org"
+  }
+
+  assert {
+    condition = (
+      toset([for record in google_dns_record_set.platform : record.name]) == toset([
+        "dev.heartwood.example.org.",
+        "id.dev.heartwood.example.org.",
+        "*.sessions.dev.heartwood.example.org.",
+      ])
+      && alltrue([for record in google_dns_record_set.platform : record.type == "A" && record.managed_zone == "heartwood"])
+    )
+    error_message = "The zone must hold A records for the console, sign-in and the session hosts."
+  }
+
+  assert {
+    condition = (
+      google_dns_managed_zone_iam_member.dns01[0].managed_zone == "heartwood"
+      && google_dns_managed_zone_iam_member.dns01[0].role == "roles/dns.admin"
+      && google_dns_managed_zone_iam_member.dns01[0].member == google_service_account.dns01[0].member
+    )
+    error_message = "The DNS-01 service account must administer the platform's zone only."
+  }
+
+  assert {
+    condition = (
+      google_service_account_iam_member.dns01[0].role == "roles/iam.workloadIdentityUser"
+      && google_service_account_iam_member.dns01[0].member == "serviceAccount:synthetic-project.svc.id.goog[cert-manager/cert-manager]"
+    )
+    error_message = "Only the Kubernetes service account of cert-manager may act as the DNS-01 service account."
+  }
+}
+
+run "dns_zone_without_name" {
+  command = plan
+
+  variables {
+    dns_zone = "heartwood"
+  }
+
+  expect_failures = [var.dns_zone]
+}
+
+run "dns_name_with_trailing_dot" {
+  command = plan
+
+  variables {
+    dns_name = "dev.heartwood.example.org."
+  }
+
+  expect_failures = [var.dns_name]
 }

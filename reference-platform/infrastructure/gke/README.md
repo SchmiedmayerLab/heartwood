@@ -12,39 +12,110 @@ SPDX-License-Identifier: MIT
 
 This OpenTofu configuration defines the Google Kubernetes Engine (GKE) cluster for the reference platform.
 It holds every cloud-specific setting of that deployment.
+`../../tools/gke_deployment.py` deploys the platform on it with one command and removes it with another.
 
-Continuous integration checks it offline with `tofu fmt -check`, `tofu validate` and `tofu test`, which contact no cloud provider.
-The tests in `tests/` plan the configuration against a mock Google provider and check its network policy enforcement, Workload Identity, node metadata, node service account role, GPU node pool, pod process limit and the absence of service account keys.
-`../../tools/gke_project.py` prepares a project for this configuration and reports its cost.
-Its tests and the tests of the spend limit function in `spend-limit/` run against simulated Google Cloud interfaces.
+## Deploy
 
-## Resources
+> [!WARNING]
+> The deployment creates billable resources: the cluster with its management fee, the system node and its disks, the reserved address, the load balancer and, while a GPU task runs, a spot NVIDIA L4 node.
+> Remove the deployment when it is not in use.
 
-| Resource | Configuration |
+In a project that [Project Setup](#project-setup) prepared, from the repository root:
+
+```bash
+python3 reference-platform/tools/gke_deployment.py deploy --project PROJECT \
+  --images values-published.yaml --values deployment.yaml
+```
+
+`--images` takes the chart values that pin the platform images by digest, as `python3 reference-platform/tools/publish_images.py values RECORD` writes them from the verified record of a published commit.
+`--values` takes the chart values of the deployment, such as projects, researchers, administrators, the model route and, without a DNS zone, the console host and the session domain; it can be given more than once.
+
+The command:
+
+1. initializes OpenTofu with the state bucket `gs://PROJECT-heartwood-state`, from which another machine can continue, and plans this configuration; the state lies at the bucket's root, or under the object prefix given with `--state-prefix`;
+2. renders the chart with all values, with a stand-in pod range before the first apply, and stops when the chart refuses them;
+3. shows the project's resources with their estimated cost, the estimated cost per hour of the deployment once the platform runs and of each GPU node, and the planned changes, and asks before it creates or changes any resource; when the plan has no changes, it first fetches the cluster's credentials into the kubeconfig, which selects the cluster's context, to compare the release;
+4. applies the plan and fetches the cluster's credentials into the kubeconfig that `KUBECONFIG` selects;
+5. installs the [cluster prerequisites](../../README.md#cluster-prerequisites) with the data plane Service as a load balancer at the reserved address, and checks the node requirements with `check-node-requirements.sh`;
+6. installs or upgrades the chart release `heartwood-platform` with `values-gke.yaml`, the image values, the deployment's values and the values that follow from the OpenTofu outputs: the chart's Gateway with the GatewayClass `heartwood`, the namespace and pod labels of the Envoy data plane, and the pod address range as the trusted proxy source;
+7. waits until the platform's deployments are available, the certificate is issued when a DNS zone is given, the Gateway is programmed and its load balancer has the reserved address;
+8. completes a TLS handshake with the console host at the reserved address, and prints the addresses.
+
+In the handshake, a certificate from Let's Encrypt must be trusted by the machine that runs the command and name the host; a certificate of the platform CA, of the Let's Encrypt staging environment or from the operator's `control.gateways.gateway.certificateSecret` is not verified, and the output says so.
+
+A second run with the same inputs asks nothing and reports no changes: OpenTofu plans no change, and the release's description holds a digest of the chart, the prerequisite scripts with their pinned sources, every values file and the certificate request of its last installation.
+The run still applies the prerequisites again and checks the node requirements and the platform's health.
+An interrupted run can be started again and continues from the state it finds.
+A release that an interrupted run left pending is rolled back to its last revision first, or uninstalled when its first installation did not finish.
+OpenTofu releases its state lock when it is interrupted; a lock that remains after a machine stopped is released with `tofu force-unlock` and the lock ID from the error.
+`--yes` skips the question.
+`remove` takes the same `--state-prefix`, and stops before it asks when the state under that prefix holds no resource while the cluster exists.
+
+### Credentials
+
+The commands pass their environment unchanged to `tofu`, `gcloud`, `kubectl` and `helm`, and need no particular way of signing in.
+The operator either acts as `heartwood-operator` through service account impersonation, as [Operator Credentials](#operator-credentials) describes, or provides a short-lived access token of that account in `CLOUDSDK_AUTH_ACCESS_TOKEN` for `gcloud` and in `GOOGLE_OAUTH_ACCESS_TOKEN` for OpenTofu.
+With impersonation, OpenTofu acts as the operator from the application default credentials of `gcloud auth application-default login`.
+With `CLOUDSDK_AUTH_ACCESS_TOKEN` set, `gke-gcloud-auth-plugin` gives `kubectl` and Helm that token and caches none.
+An access token expires after one hour, and a deployment can take longer.
+The step that runs when the token expires fails with an authentication error; the command stops and can be run again with a new token.
+OpenTofu can then fail to release its state lock as well; the next run reports the lock, which `tofu force-unlock` with the lock ID releases.
+
+### Public Host Names
+
+With `--dns-zone ZONE --dns-name NAME`, the platform answers at host names in a Cloud DNS zone of the project with a certificate from Let's Encrypt:
+
+| Host | Use |
 |---|---|
-| Cluster | Zonal GKE Standard cluster, `REGULAR` release channel, control plane version 1.36, no default node pool (which needs 1.36.4-gke.1469000 or later) |
-| Network | Dedicated VPC network and subnet with secondary ranges for pods and services |
-| Network policy | Dataplane V2 (`ADVANCED_DATAPATH`), which enforces Kubernetes NetworkPolicy |
-| Node image | Ubuntu with containerd on both node pools; the sandbox needs Landlock, which the kernel of Container-Optimized OS does not have; unlike Container-Optimized OS, the Ubuntu image has a package manager and a writable root file system |
-| DNS | kube-dns without NodeLocal DNSCache; the platform's network policies allow DNS to the pods labelled `k8s-app=kube-dns`, and with the cache a pod under an egress policy cannot resolve names |
-| Workload identity | Workload Identity pool `PROJECT.svc.id.goog`; node pools expose the GKE metadata server to pods |
-| System node pool | `t2d-standard-8` nodes. Their cores start a worker within the gateway's 30-second limit for its first check, which `e2-standard-4` nodes did not. A batch task's executor has to fit on the node of its worker, which a four-core node that also runs the platform did not allow. The pool is autoscaled from one to three; the pool is created without nodes and receives its first node from the autoscaler within a few minutes |
-| GPU node pool | `g2-standard-8` spot nodes with one NVIDIA L4 GPU each, autoscaled from zero to one; GKE installs the driver, and on the Ubuntu image with Secure Boot GKE installed it and `nvidia-smi` reported an NVIDIA L4; the pool taints its nodes with `nvidia.com/gpu=present:NoSchedule`; the worker and the executor of a GPU task both run on one node of the pool, because they share the task's ReadWriteOnce workspace claim. An executor that does not fit on its worker's node waits there, and the autoscaler cannot help, because a new node does not satisfy the affinity. With `gpu_node_count_max` above 1, the worker of a second GPU task can land on a node whose GPU is in use, and its executor then waits for that GPU. Spot capacity is per zone: an attempt to create a spot L4 node in the cluster's zone has failed because the zone had no capacity, and the pool then stays without a node until capacity returns |
-| Pod process limit | The kubelet of both node pools limits each pod to `pod_pids_limit` processes, 4096 by default |
-| Node identity | Dedicated service account with the role `roles/container.defaultNodeServiceAccount` only |
-| Access | Nodes have public addresses; the control plane endpoint accepts authenticated requests from any address |
-| APIs | Compute Engine and Kubernetes Engine, left enabled on removal |
+| `NAME` | Console |
+| `id.NAME` | Sign-in |
+| `<session>.sessions.NAME` | Sessions |
 
-The configuration creates no service account keys.
-Variables in `variables.tf` set the project, region, zone, cluster name, machine types, autoscaler bounds and pod process limit.
-The chart values for this cluster are in `../../chart/heartwood-platform/values-gke.yaml`.
+OpenTofu creates an A record for each host with the reserved address, and the service account `CLUSTER-dns01` with `roles/dns.admin` on that zone only.
+The prerequisites then include cert-manager, which acts as that service account through Workload Identity and answers DNS-01 challenges in the zone.
+The command requests the Certificate `heartwood-public` in `heartwood-platform` for the three hosts, sets `console.host`, `keycloak.url`, `control.gateways.sessionDomain` and `control.gateways.gateway.certificateSecret`, waits until the certificate is issued, and prints the three addresses.
+cert-manager renews the certificate before it expires.
+
+The account that runs OpenTofu needs `roles/dns.admin` on the zone to create the records and to grant the zone role; `gke_project.py setup --dns-zone ZONE` grants it to the operator on that zone only.
+Let's Encrypt issues at most five certificates for the same set of host names in seven days.
+For repeated test deployments, `--staging-certificate` requests the certificate from the Let's Encrypt staging environment, whose certificates browsers do not trust.
+
+A later deployment without `--dns-zone` removes the records and the DNS-01 service account, and leaves cert-manager, its ClusterIssuers and the Certificate `heartwood-public` in the cluster until the removal.
+
+Without a DNS zone, the console host and the session domain come from `--values`, the listeners present certificates of the platform CA, and the operator points those names at the printed address.
+
+## Remove
+
+> [!WARNING]
+> The removal deletes every volume of the platform with its data.
+
+```bash
+python3 reference-platform/tools/gke_deployment.py remove --project PROJECT
+```
+
+The command shows the project's resources with their estimated cost and asks before it deletes anything.
+It then:
+
+1. uninstalls the chart release;
+2. deletes the namespaces `heartwood-platform`, `heartwood-sessions`, `hw-s-*` and `hw-jobs-*` with their volume claims, and waits until every PersistentVolume is gone, so the Persistent Disks behind them are deleted;
+3. removes the cluster prerequisites, which waits until the load balancer of the data plane is deleted;
+4. runs `tofu destroy`, which deletes the cluster, its node pools, the address, the DNS records, the network, and the service accounts with their IAM bindings.
+
+It ends with an inventory of the project, each resource with its estimated cost.
+When a resource of the deployment is left, the command names it and exits with a non-zero status.
+The resources of the deployment are the cluster, the VMs and boot disks of its node pools, the disks that the Persistent Disk CSI driver created for volume claims in the platform's namespaces, the address `CLUSTER-gateway`, and the forwarding rules at that address or of the Service `envoy-gateway-system/heartwood-sessions-gateway`.
+A repeated run continues where an interrupted one stopped, and skips the steps in the cluster when the project's cluster list no longer contains the cluster or lists it as provisioning, stopping or failed.
+What the project setup created stays: the operator and spend limit service accounts, the state bucket, the budget and the spend limit function.
+The Compute Engine and Kubernetes Engine APIs stay enabled, because other resources in the project can depend on them.
+`--yes` skips the question.
 
 ## Prerequisites
 
-- OpenTofu 1.13 or later, the Google Cloud CLI (`gcloud`), Python 3.12 or later, and OpenSSL.
+- OpenTofu 1.13 or later, the Google Cloud CLI (`gcloud`) with `gke-gcloud-auth-plugin`, Python 3.12 or later, and OpenSSL.
+- For the deploy and remove commands also kubectl, Helm, bash, curl and jq.
 - An existing Google Cloud project that is linked to a billing account, with quota for one spot NVIDIA L4 GPU in the chosen region.
-- A `gcloud` sign-in of your own account with Owner, or with Editor and Project IAM Admin, on that project, without service account impersonation. No role on the billing account is needed.
-- Application default credentials from the same sign-in for OpenTofu: `gcloud auth application-default login`.
+- For the project setup, a `gcloud` sign-in of your own account with Owner, or with Editor and Project IAM Admin, on that project, without service account impersonation. No role on the billing account is needed.
+- For the deploy and remove commands, the credentials that [Credentials](#credentials) describes.
 
 ## Project Setup
 
@@ -63,7 +134,8 @@ It then:
 - enables the APIs that the configuration, the state bucket and the spend limit need;
 - creates the operator service account `heartwood-operator` with the roles below;
 - creates the state bucket `gs://PROJECT-heartwood-state` in `us-central1` with object versioning, uniform bucket-level access and public access prevention;
-- sets up the spend limit described below.
+- sets up the spend limit described below;
+- with `--dns-zone ZONE`, grants the operator `roles/dns.admin` on that Cloud DNS managed zone, and removes a binding of that role for the operator on the project; a signed-in account that is not Owner and holds neither `roles/dns.admin` nor `roles/iam.securityAdmin` on the project receives `roles/dns.admin`, which setting the zone's IAM policy needs.
 
 The command lists every account, grant and resource it will add before it asks.
 It grants only the roles that are missing, enables only the APIs that are disabled, and creates only what does not exist, so a repeated run changes nothing that is in place.
@@ -79,20 +151,21 @@ The command ends with a line that states whether the spend limit is active, and 
 | `heartwood-operator` | `roles/storage.objectAdmin` | Project, conditional on the state bucket and its objects |
 | `heartwood-operator` | `roles/resourcemanager.projectIamAdmin`, with a condition that allows granting and revoking only `roles/container.defaultNodeServiceAccount` | Project |
 | `heartwood-operator` | `roles/pubsub.publisher`, to publish a test notification, with the spend limit only | Project |
+| `heartwood-operator` | `roles/dns.admin`, with `--dns-zone` only | The managed zone `ZONE` |
 | Signed-in account | `roles/iam.serviceAccountTokenCreator`, without `--encrypt-to` | `heartwood-operator` |
-| Signed-in account | `roles/pubsub.admin` and `roles/run.admin` with the spend limit, and `roles/iam.serviceAccountAdmin` for the bindings on service accounts, when it is not Owner | Project |
+| Signed-in account | `roles/pubsub.admin` and `roles/run.admin` with the spend limit, `roles/iam.serviceAccountAdmin` for the bindings on service accounts, and `roles/dns.admin` with `--dns-zone` for the zone's IAM policy, when it is not Owner | Project |
 | `heartwood-spend-limit` | `roles/container.clusterAdmin`, `roles/compute.instanceAdmin.v1`, `roles/run.invoker` | Project |
 | `heartwood-spend-limit-build` | `roles/cloudbuild.builds.builder` | Project |
 | Pub/Sub service agent of the project | `roles/iam.serviceAccountTokenCreator`, which projects created before April 2021 need for push deliveries | `heartwood-spend-limit` |
 
 With its own roles, the operator can create and change clusters, node pools, VMs, networks, disks and load balancers, create service accounts, enable APIs, read logs, and list, read and write objects in the OpenTofu state bucket.
 Setup preserves pre-existing unconditional grants. On an existing project, verify state access under the condition and remove any broader storage grants separately.
-Its own roles let it grant and revoke only the GKE node role on the project, and they do not let it grant other project roles, create or delete buckets, change DNS zones, or change billing.
+Its own roles let it grant and revoke only the GKE node role on the project, and they do not let it grant other project roles, create or delete buckets, change DNS zones other than the zone of `--dns-zone`, or change billing.
 These limits apply to the operator's own roles only.
 Service Account Admin and Service Account User on the project let the operator act as every service account of the project and use that account's roles, so its effective access includes the roles of all service accounts in the project.
 In many projects, the Compute Engine default service account holds Editor, and the operator can then use Editor through it.
 
-The command never removes grants.
+The command removes no grant other than a project binding of `roles/dns.admin` for the operator, which `--dns-zone` replaces with the zone grant.
 A project that was prepared with broader operator roles keeps them until they are removed by hand.
 A conditional binding of a role next to an unconditional binding of the same role for the same member has no effect, because the unconditional binding already grants the role.
 
@@ -151,13 +224,12 @@ The command therefore connects a monthly budget to a function that suspends the 
   It sends emails at 25, 50, 80 and 100 percent of the amount and at a forecast of 100 percent to the signed-in account or the address given with `--alert-email`; the billing account's administrators are not notified.
   The command creates or updates only this budget; other budgets of the billing account stay as they are.
 - The budget publishes its notifications to the Pub/Sub topic `heartwood-spend-limit`, which triggers the Cloud Run function `heartwood-spend-limit` in `us-central1`, deployed from `spend-limit/`.
-- Once a notification reports a cost at or above the budget amount, the function disables autoscaling on every GKE node pool, resizes it to zero and stops every other running VM.
+- Once a notification reports a cost at or above the budget amount, the function disables autoscaling on every GKE node pool, resizes the pool's managed instance groups to zero through Compute Engine and stops every other started VM.
   It skips Autopilot clusters, and VMs with a local SSD, whose data stopping would discard, and reports them in its log.
   In a cluster with node auto-provisioning, the limit has no lasting effect, because GKE can create node pools again.
   A VM in a managed instance group outside GKE is started again by its group.
-- GKE runs one operation at a time on a cluster, so the function first waits for the cluster's running operations.
-  A resize to zero that is still running counts as in progress.
-  A node pool or VM that was neither suspended nor in progress makes the invocation fail, so Pub/Sub delivers the notification again.
+- An invocation fails, and Pub/Sub delivers the notification again, when at its end a node pool still has an instance, a VM has not stopped or a listing was incomplete.
+  A node pool of a cluster whose GKE operation still runs at that point stays as it is until a later delivery.
   A notification older than 30 minutes is ignored.
 
 Cost data reaches the budget with a delay of several hours or more, so the suspension follows the limit with that delay and the cost at that time can exceed the amount.
@@ -166,32 +238,45 @@ Data on the nodes themselves is lost with the nodes.
 After a suspension, autoscaling of the node pools stays disabled until `tofu apply` or a manual change enables it again.
 
 To continue in a month in which the limit was reached, run the setup again with a higher `--budget`.
-A notification that was sent before the budget was raised can still suspend the project for up to 30 minutes after it was sent, so wait that long before you resume.
-Then run `tofu apply`, which restores the autoscaling bounds of the node pools.
+A notification is accepted for 30 minutes after it was sent and its invocation can then run for up to 9 more minutes, the function's timeout, so wait 40 minutes after raising the budget before you resume.
+Then resume in two steps:
+
+1. Run `tofu apply`, which enables autoscaling of the node pools again with their bounds.
+2. Resize the instance group of the `system` node pool to one node:
+
+   ```bash
+   gcloud container node-pools describe system --cluster CLUSTER --zone ZONE --project PROJECT \
+     --format='value(instanceGroupUrls)'
+   gcloud compute instance-groups managed resize GROUP --size 1 --zone ZONE --project PROJECT
+   ```
+
+   `GROUP` is the last part of the URL that the first command prints.
 
 `--no-budget` sets up no budget, topic or function and leaves an existing spend limit as it is.
 
-## Apply
+## Resources
 
-> [!WARNING]
-> The apply creates billable resources: the cluster with its management fee, the system nodes, the disks and, when a GPU task runs, a spot NVIDIA L4 node.
-> Check the cost with `gke_project.py cost` after changes and remove the cluster when it is not in use.
+| Resource | Configuration |
+|---|---|
+| Cluster | Zonal GKE Standard cluster, `REGULAR` release channel, control plane version 1.36, no default node pool (which needs 1.36.4-gke.1469000 or later) |
+| Network | Dedicated VPC network and subnet with secondary ranges for pods and services |
+| Network policy | Dataplane V2 (`ADVANCED_DATAPATH`), which enforces Kubernetes NetworkPolicy |
+| Node image | Ubuntu with containerd on both node pools; the sandbox needs Landlock, which the kernel of Container-Optimized OS does not have; unlike Container-Optimized OS, the Ubuntu image has a package manager and a writable root file system |
+| DNS | kube-dns without NodeLocal DNSCache; the platform's network policies allow DNS to the pods labelled `k8s-app=kube-dns`, and with the cache a pod under an egress policy cannot resolve names |
+| Workload identity | Workload Identity pool `PROJECT.svc.id.goog`; node pools expose the GKE metadata server to pods |
+| System node pool | `t2d-standard-8` nodes. Their cores start a worker within the gateway's 30-second limit for its first check, which `e2-standard-4` nodes did not. A batch task's executor has to fit on the node of its worker, which a four-core node that also runs the platform did not allow. The pool is autoscaled from one to three; the pool is created without nodes and receives its first node from the autoscaler within a few minutes |
+| GPU node pool | `g2-standard-8` spot nodes with one NVIDIA L4 GPU each, autoscaled from zero to one; GKE installs the driver, and on the Ubuntu image with Secure Boot GKE installed it and `nvidia-smi` reported an NVIDIA L4; the pool taints its nodes with `nvidia.com/gpu=present:NoSchedule`; the worker and the executor of a GPU task both run on one node of the pool, because they share the task's ReadWriteOnce workspace claim. An executor that does not fit on its worker's node waits there, and the autoscaler cannot help, because a new node does not satisfy the affinity. With `gpu_node_count_max` above 1, the worker of a second GPU task can land on a node whose GPU is in use, and its executor then waits for that GPU. Spot capacity is per zone: an attempt to create a spot L4 node in the cluster's zone has failed because the zone had no capacity, and the pool then stays without a node until capacity returns |
+| Pod process limit | The kubelet of both node pools limits each pod to `pod_pids_limit` processes, 4096 by default |
+| Gateway address | Reserved regional external address `CLUSTER-gateway`, which the load balancer of the Envoy Gateway data plane uses; `install-prerequisites.sh --load-balancer` gives it to the data plane Service |
+| DNS records | With `dns_zone`, A records in that Cloud DNS zone for `dns_name`, `id.<dns_name>` and `*.sessions.<dns_name>`, each with the Gateway address |
+| DNS-01 identity | With `dns_zone`, the service account `CLUSTER-dns01` with `roles/dns.admin` on that zone only, which the Kubernetes service account `cert-manager/cert-manager` uses through Workload Identity to answer the DNS-01 challenges of the platform's certificate |
+| Node identity | Dedicated service account with the role `roles/container.defaultNodeServiceAccount` only |
+| Access | Nodes have public addresses; the control plane endpoint accepts authenticated requests from any address |
+| APIs | Compute Engine and Kubernetes Engine, left enabled on removal |
 
-From the repository root, with the state bucket that the setup created:
-
-```bash
-tofu -chdir=reference-platform/infrastructure/gke init -backend-config=bucket=PROJECT-heartwood-state
-tofu -chdir=reference-platform/infrastructure/gke apply -var project_id=PROJECT
-```
-
-A second apply of the unchanged configuration reported no changes on a cluster.
-OpenTofu keeps the state in the state bucket, which keeps earlier versions of it.
-
-To use the cluster with `kubectl`:
-
-```bash
-gcloud container clusters get-credentials heartwood-reference --zone us-central1-a --project PROJECT
-```
+The configuration creates no service account keys.
+Variables in `variables.tf` set the project, region, zone, cluster name, machine types, autoscaler bounds, pod process limit, and the optional DNS zone and name.
+The chart values for this cluster are in `../../chart/heartwood-platform/values-gke.yaml`.
 
 ## Cost Check
 
@@ -205,16 +290,27 @@ When the project's log is readable, the command also shows the latest cost and b
 The command changes nothing.
 The billing reports in the Google Cloud console remain the reference for the actual cost.
 
-## Remove
+## Checks
+
+Continuous integration checks the configuration offline with `tofu fmt -check`, `tofu validate` and `tofu test`, which contact no cloud provider.
+The tests in `tests/` plan the configuration against a mock Google provider and check its network policy enforcement, Workload Identity, node metadata, node service account role, GPU node pool, pod process limit, Gateway address, DNS records, DNS-01 identity and the absence of service account keys.
+The tests of `gke_project.py`, `gke_deployment.py`, the cluster prerequisite scripts and the spend limit function in `spend-limit/` run against simulated Google Cloud, OpenTofu, Kubernetes and Helm interfaces.
+
+## Individual Steps
+
+The first steps of the deploy command can also be run one at a time from the repository root:
+
+```bash
+tofu -chdir=reference-platform/infrastructure/gke init -backend-config=bucket=PROJECT-heartwood-state
+tofu -chdir=reference-platform/infrastructure/gke apply -var project_id=PROJECT
+gcloud container clusters get-credentials heartwood-reference --zone us-central1-a --project PROJECT
+bash reference-platform/cluster/install-prerequisites.sh CONTEXT --load-balancer ADDRESS
+bash reference-platform/cluster/check-node-requirements.sh CONTEXT 4096
+```
+
+OpenTofu keeps the state in the state bucket, which keeps earlier versions of it.
+`tofu output` prints the Gateway address, the pod address range and the other values that the chart installation needs.
 
 Deleting a cluster leaves the Persistent Disks of its dynamically provisioned volumes in the project.
 Load balancers that Services of type `LoadBalancer`, Ingress or Gateway resources created also stay, and they keep the network from being deleted.
-Uninstall the chart, delete every PersistentVolumeClaim, wait until every PersistentVolume is gone, then run:
-
-```bash
-tofu -chdir=reference-platform/infrastructure/gke destroy -var project_id=PROJECT
-```
-
-Removal deletes the cluster, its node pools, the network, the node service account and its IAM bindings.
-What the project setup created stays: the operator and spend limit service accounts, the state bucket, the budget and the spend limit function.
-The Compute Engine and Kubernetes Engine APIs stay enabled, because other resources in the project can depend on them.
+By hand, uninstall the chart, delete every PersistentVolumeClaim, wait until every PersistentVolume is gone, run `remove-prerequisites.sh`, and then `tofu destroy -var project_id=PROJECT`.

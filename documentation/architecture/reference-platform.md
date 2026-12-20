@@ -123,8 +123,8 @@ Platform services take no claim of Heartwood as authority: they verify each toke
 | `heartwood-sessions` | Chart | One volume claim per researcher and project, and the gateway pod, Service, `BackendTLSPolicy` and `HTTPRoute` of each running session |
 | `hw-s-<session>` | Control service, at the first launch | The session's OpenShell gateway, its sandboxes, staging and copy pods, and the attempt and project data claims |
 | `hw-jobs-<project>` | Chart, with the Funnel executor | One project's Funnel server, worker Jobs and executor Jobs |
-| `agent-sandbox-system` | Cluster setup; `reference-platform/cluster/create-cluster.sh` on kind | Agent Sandbox controller |
-| `envoy-gateway-system` | Cluster setup; `reference-platform/cluster/create-cluster.sh` on kind | Envoy Gateway controller and the data plane of the chart's Gateway |
+| `agent-sandbox-system` | Cluster setup; `reference-platform/cluster/install-prerequisites.sh` | Agent Sandbox controller |
+| `envoy-gateway-system` | Cluster setup; `reference-platform/cluster/install-prerequisites.sh` | Envoy Gateway controller and the data plane of the chart's Gateway |
 | `mount-s3` | Operator, with the Mountpoint S3 CSI driver | Mountpoint pods of dataset volumes |
 
 Every namespace that the chart or the control service creates denies ingress by default, and each component admits only its named callers; `agent-sandbox-system`, `envoy-gateway-system` and `mount-s3` carry no such policy from the platform.

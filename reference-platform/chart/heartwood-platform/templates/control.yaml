@@ -57,6 +57,10 @@ SPDX-License-Identifier: MIT
 {{- $modelRoute := dict "profile_id" $route.profileId "model" $workerModel "endpoint" (printf "%s/v1/chat/completions" $litellm) "provider" $route.provider "placeholder_env" $route.placeholderEnv "binaries" $route.binaries "data_handling" $handling -}}
 {{- $inference := dict "session_reservation" .Values.control.inference.sessionReservation "litellm_url" $litellm "master_key_file" "/etc/heartwood-control/litellm/master-key" "models" $routeModels "settle_wait_seconds" .Values.inference.settleWaitSeconds "openshell_cli" "/usr/local/bin/openshell" -}}
 {{- $hosted := dict "data_url" (printf "https://heartwood-data.%s.svc.cluster.local:8443" .Release.Namespace) "control_url" (printf "https://heartwood-control.%s.svc.cluster.local:8443" .Release.Namespace) "worker" $hostedWorker "model_route" $modelRoute "session_check_seconds" .Values.control.sessionCheckSeconds -}}
+{{- /* With a public issuer, gateways still reach Keycloak in the cluster, with the platform CA. */ -}}
+{{- if .Values.keycloak.url -}}
+{{- $_ := set $hosted "provider_url" (printf "https://%s:8443/realms/heartwood" (include "heartwood.keycloakService" .)) -}}
+{{- end -}}
 {{- /* The job service runs when the chart has projects. */ -}}
 {{- if .Values.projects -}}
 {{- $_ := set $hosted "jobs_url" (printf "https://heartwood-jobs.%s.svc.cluster.local:8443" .Release.Namespace) -}}
