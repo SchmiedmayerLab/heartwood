@@ -1,0 +1,36 @@
+# This source file is part of the Heartwood open-source project
+#
+# SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+#
+# SPDX-License-Identifier: MIT
+
+# A synthetic institution's OpenID Connect provider for the chart tests, with its own
+# Keycloak host and no local researcher accounts.
+researchers: []
+
+keycloak:
+  url: https://id.dev.example.test
+  identityProvider:
+    alias: example
+    displayName: Example University
+    issuer: https://login.example.test
+    authorizationUrl: https://login.example.test/oidc/authorize
+    tokenUrl: https://login.example.test/oidc/token
+    userInfoUrl: https://login.example.test/oidc/userinfo
+    jwksUrl: https://login.example.test/oidc/keys
+    clientId: heartwood-dev
+    clientSecretName: example-identity-provider
+    scopes: [openid, profile, email, entitlements]
+    administrators:
+      claim: preferred_username
+      values: [first-admin]
+    administratorGroups:
+      claim: groups
+      values: ["example:heartwood-admins"]
+
+console:
+  host: console.dev.example.test
+
+control:
+  gateways:
+    sessionDomain: sessions.dev.example.test

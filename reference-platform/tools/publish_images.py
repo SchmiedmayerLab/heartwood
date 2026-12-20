@@ -222,8 +222,11 @@ def _registry_digest(reference: str) -> str | None:
 def _push_image(local: str, reference: str) -> str:
     """Push a local image under a reference and return the digest the push reported."""
     _run(["docker", "tag", local, reference])
-    output = _output(["docker", "push", reference])
+    result = subprocess.run(["docker", "push", reference], capture_output=True, text=True)
+    output = result.stdout
     print(output, end="")
+    if result.returncode != 0:
+        raise RecordError(f"the push of {reference} failed: {result.stderr.strip()}")
     pushed = _PUSHED.findall(output)
     if not pushed:
         raise RecordError(f"the push of {reference} reported no digest")

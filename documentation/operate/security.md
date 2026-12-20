@@ -448,6 +448,9 @@ When the answer to an invitation approval is lost, the page does not send the ap
 
 The control service refuses a decision on a request, and a change that only the administrator role allows, when the exchanged token's `auth_time` is older than `control.recentSignInSeconds`, and journals each refused request it receives; a browser attempt that the console asks again after a refresh can therefore write two refused entries.
 For a browser session, the console then refreshes its tokens and asks once more when the new token carries a later sign-in time, and otherwise answers with the URL of a fresh sign-in, which asks Keycloak for the password with `max_age=0`.
+When Keycloak delegates sign-in to an institution's identity provider, as Institutional Sign-In in `reference-platform/README.md` describes, `auth_time` is the time of the last password entry at the provider, and Keycloak refuses every answer of the provider without it.
+A fresh sign-in then sends `prompt=login` and a `max_age` of `control.recentSignInSeconds` instead, which Keycloak forwards, refusing the provider's answer when its `auth_time` is older, so a provider that ignores `prompt=login` and `max_age` ends the fresh sign-in with an error once its last authentication is older than the bound.
+The bound follows the provider's clock, and the control service refuses an `auth_time` more than a minute ahead of its own.
 `auth_time` is a property of the Keycloak session: a password entry in any client of the session, such as a fresh sign-in in another tab, makes every token of that session recent at its next refresh or exchange.
 A stolen console cookie or refresh token therefore passes the bound as soon as the person enters the password anywhere in that session.
 The bound limits how long after a password entry a decision can happen; it does not bind the decision to the device where the password was entered.
@@ -463,7 +466,7 @@ On Linux, a process running as the same user can access that user's unlocked Sec
 Use `--ephemeral` to keep a routine command's sign-in in process memory.
 The CLI requires one of these operating system stores for persistence and has no plaintext fallback.
 CLI `sign-out` removes the local refresh credential for the connection.
-Console sign-out ends the identity provider's session.
+Console sign-out ends the Keycloak session; an institution's identity provider to which Keycloak delegates sign-in keeps its own session.
 A launch, stop, deletion or decision is sent only after the person types `yes` at a terminal, and is refused when standard input is not a terminal; no option skips the confirmation.
 Every decision starts a new device grant and keeps its tokens in process memory.
 Before a decision, the command asks the person to confirm the code in a private window or a browser without a session, because a device sign-in in a browser with a live Keycloak session gives a token with that session's sign-in time; the control service's bound then refuses an old one, and the command prints the console's fresh sign-in.

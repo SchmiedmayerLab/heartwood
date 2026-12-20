@@ -1,0 +1,43 @@
+# This source file is part of the Heartwood open-source project
+#
+# SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+#
+# SPDX-License-Identifier: MIT
+
+# An installation that delegates sign-in to a synthetic institution, for the stage
+# identity-provider of the cluster tests. test_identity_provider.py creates the
+# institution as the realm synthetic-institution of the platform's own Keycloak, with its
+# client heartwood, and removes it afterwards. Pass this file after values-fixtures.yaml
+# and the cluster's values, on a new installation, after creating the client secret:
+#
+#   openssl rand -hex 32 | tr -d '\n' | kubectl --namespace heartwood-platform \
+#     create secret generic synthetic-identity-provider --from-file=client-secret=/dev/stdin
+#
+# The issuer is the synthetic realm under Keycloak's own issuer: with a keycloak.url,
+# set issuer to <keycloak.url>/realms/synthetic-institution. Keycloak reaches the realm's
+# endpoints at its in-cluster address with the platform CA, and the test's browser, in a
+# pod of the cluster, does too. inCluster lets Keycloak trust the platform CA and call
+# its own Service.
+researchers: []
+
+keycloak:
+  identityProvider:
+    alias: synthetic
+    displayName: Synthetic Institution
+    issuer: https://keycloak.heartwood-platform.svc.cluster.local:8443/realms/synthetic-institution
+    authorizationUrl: https://keycloak.heartwood-platform.svc.cluster.local:8443/realms/synthetic-institution/protocol/openid-connect/auth
+    tokenUrl: https://keycloak.heartwood-platform.svc.cluster.local:8443/realms/synthetic-institution/protocol/openid-connect/token
+    userInfoUrl: https://keycloak.heartwood-platform.svc.cluster.local:8443/realms/synthetic-institution/protocol/openid-connect/userinfo
+    jwksUrl: https://keycloak.heartwood-platform.svc.cluster.local:8443/realms/synthetic-institution/protocol/openid-connect/certs
+    clientId: heartwood
+    clientSecretName: synthetic-identity-provider
+    scopes: [openid, profile, email]
+    emailDomains: [institution.example]
+    # The synthetic realm runs in the platform's Keycloak.
+    inCluster: true
+    administrators:
+      claim: preferred_username
+      values: [institution-admin]
+    administratorGroups:
+      claim: groups
+      values: [heartwood-admins]

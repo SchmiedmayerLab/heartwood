@@ -78,6 +78,10 @@ Email = Annotated[str, StringConstraints(pattern=r"^[^@\s]{1,64}@[^@\s]{1,255}$"
 _LOGGER = logging.getLogger(__name__)
 
 
+# How far ahead of the service's clock a token's auth_time may lie.
+_CLOCK_LEEWAY_SECONDS = 60
+
+
 class _Operation(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
@@ -392,7 +396,9 @@ class Operations:
         """Refuse a console caller whose last password entry is older than the bound.
 
         The time comes from the signed token, which carries the identity provider
-        session's ``auth_time``; a token without it is refused.
+        session's ``auth_time``; a token without it is refused, and so is one whose time
+        lies more than a minute ahead, because an institution's provider sets it with its
+        own clock.
         """
         if not isinstance(caller, ConsoleUser):
             return
@@ -400,6 +406,7 @@ class Operations:
         if (
             caller.auth_time is None
             or now - caller.auth_time > self._recent_sign_in.total_seconds()
+            or caller.auth_time - now > _CLOCK_LEEWAY_SECONDS
         ):
             raise SignInNotRecentError(self._recent_sign_in)
 

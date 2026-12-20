@@ -56,7 +56,18 @@ _OBSERVED = (
     "test_hosted_worker.py::test_the_gateway_discovers_the_route_models_with_its_discovery_key",
     "test_hosted_worker.py::test_an_approved_tool_call_runs_in_the_worker_through_the_model_route",
 )
-STAGES = ("platform", "hosted", "hosted-local-route", "end-to-end", "gateways", "worker")
+# The sign-in through an identity provider, on an installation with
+# values-identity-provider.yaml.
+_IDENTITY_PROVIDER = ("test_identity_provider.py",)
+STAGES = (
+    "platform",
+    "hosted",
+    "hosted-local-route",
+    "end-to-end",
+    "gateways",
+    "worker",
+    "identity-provider",
+)
 
 
 @dataclass(frozen=True)
@@ -73,7 +84,7 @@ def _path(test: str) -> str:
 
 def platform_files(directory: Path = _TESTS) -> list[str]:
     """The test files of the platform stage: every file that no other stage names."""
-    named = {*_HOSTED, *_END_TO_END, *_GATEWAYS}
+    named = {*_HOSTED, *_END_TO_END, *_GATEWAYS, *_IDENTITY_PROVIDER}
     return sorted(path.name for path in directory.glob("test_*.py") if path.name not in named)
 
 
@@ -112,6 +123,8 @@ def units(stage: str, directory: Path = _TESTS) -> list[Unit]:
             )
             for name in _GATEWAYS
         ]
+    if stage == "identity-provider":
+        return [Unit(Path(name).stem, (_path(name),)) for name in _IDENTITY_PROVIDER]
     if stage == "worker":
         return [Unit("test_hosted_worker_observed", tuple(_path(test) for test in _OBSERVED))]
     raise ValueError(f"unknown stage {stage!r}")
