@@ -619,6 +619,12 @@
                 "minLength": 1
               }
             },
+            "clusterServiceAnnotations": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
             "resources": {
               "type": "object"
             },

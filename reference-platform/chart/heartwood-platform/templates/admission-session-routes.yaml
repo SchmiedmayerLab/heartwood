@@ -58,10 +58,14 @@ spec:
       message: only HTTPRoutes and BackendTLSPolicies of the Gateway API are admitted in {{ $sessions }}, and no ReferenceGrant
     # The control service creates its Services, routes and BackendTLSPolicies without
     # annotations, and an update of its leaves those that another party set as they are.
-    # A mutating webhook that adds annotations to new objects makes this rule refuse them.
+    # A mutating webhook that adds annotations to new objects makes this rule refuse them,
+    # except for the annotations of control.gateways.clusterServiceAnnotations on a Service.
     - expression: >-
         !variables.control || (request.operation == 'CREATE'
-        ? !has(object.metadata.annotations)
+        ? (!has(object.metadata.annotations)
+        {{- with .Values.control.gateways.clusterServiceAnnotations }}
+        || (variables.resource == 'services' && object.metadata.annotations == {{ toJson . }})
+        {{- end }})
         : object.metadata.?annotations == oldObject.metadata.?annotations)
       message: the control service creates its Services, routes and BackendTLSPolicies without annotations and changes none
     - expression: >-

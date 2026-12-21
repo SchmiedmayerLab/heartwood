@@ -22,11 +22,11 @@ It is kept apart from the Heartwood application packages under `packages/`.
 | `cluster/` | kind cluster fixture: configuration, creation and deletion scripts, the network policy controls and the chart installation script |
 | `images/funnel/` | Build of the Funnel image: `funnel.json` with the pinned source and its recorded patches, the patches and the `Dockerfile` |
 | `images/litellm/` | Docker build context for the platform proxy, based on the pinned non-root LiteLLM release |
-| `infrastructure/gke/` | OpenTofu configuration of the GKE cluster; see its [README](infrastructure/gke/README.md) |
+| `infrastructure/gke/` | OpenTofu configuration of the GKE cluster and the spend limit function of its project; see its [README](infrastructure/gke/README.md) |
 | `services/` | Python project `heartwood-reference-platform` with its own `pyproject.toml` and `uv.lock`; package `heartwood_platform` in `src/`, service and chart template tests in `tests/`, and the `Dockerfile` of the platform services image |
 | `tests/cluster/` | Tests that run against a cluster with the chart installed |
 | `tests/gateway/` | Tests that run a Heartwood gateway against the platform services in one process, in the application workspace |
-| `tools/` | `check_cloud_boundary.py`, the cloud boundary check, `render_openshell.py` with its values file, `prepare_funnel.py`, which prepares the Funnel build, and `publish_images.py`, which publishes the platform images and pins them in chart values |
+| `tools/` | `check_cloud_boundary.py`, the cloud boundary check, `render_openshell.py` with its values file, `prepare_funnel.py`, which prepares the Funnel build, `publish_images.py`, which publishes the platform images and pins them in chart values, and `gke_project.py`, which prepares a Google Cloud project for the GKE configuration and reports its cost |
 
 ## Separation Rules
 
@@ -198,6 +198,7 @@ The chart configures it from these values:
 | `control.gateways.gateway.listener` | The listener of the Gateway that every route names |
 | `control.gateways.dataPlane.namespace`, `dataPlane.podLabels` | The pods of the Gateway data plane, which alone reach a gateway's web port |
 | `control.gateways.trustedProxySources` | The addresses of the data plane, from which a gateway accepts proxy headers |
+| `control.gateways.clusterServiceAnnotations` | The annotations that the cluster adds to every new Service; admission accepts a new Service of the control service only without annotations or with exactly these |
 | `control.gateways.resources`, `storage` | The resources of a gateway container and the size and StorageClass of its volume claim |
 | `control.gateways.limits`, `sweepSeconds` | The idle shutdown below |
 
@@ -1005,8 +1006,10 @@ Two further policies apply in `heartwood-sessions`.
 - A route is named `hw-gw-<session>`, carries the one host `<session>.<control.gateways.sessionDomain>`, attaches to the listener `control.gateways.gateway.listener` of the installation's Gateway and to no default Gateway, has one rule with the path match `/` and no header, query or method match, no filter, and one backend, the Service `hw-gw-<session>` of the same namespace at port 8888.
 - A BackendTLSPolicy is named `hw-gw-<session>`, targets the Service `hw-gw-<session>`, and verifies the host name `hw-gw-<session>.hw-gateways.heartwood-sessions.svc` against the ConfigMap `platform-ca` alone.
 - A Service of the control service is named `hw-gw-<session>` and selects only that session's gateway pod at port 8888.
-- The control service creates its Services, routes and BackendTLSPolicies without annotations and changes none of those that another party set later, and its Services name no application protocol.
-  A mutating webhook that adds annotations to these objects at their creation makes the rule refuse them.
+- When the control service creates a Service, it carries no annotations or exactly those of `control.gateways.clusterServiceAnnotations`.
+  Routes and BackendTLSPolicies that the control service creates carry no annotations.
+  Admission rejects these creations if a webhook adds annotations beyond those allowed for the resource.
+- An update by the control service leaves the annotations of its Services, routes and BackendTLSPolicies unchanged, including those that another party set, and its Services name no application protocol.
 - No Gateway API object other than an HTTPRoute or a BackendTLSPolicy is admitted, so neither another route kind nor a ReferenceGrant, which would let routes of other namespaces reach these Services.
 
 ### OpenShell Objects

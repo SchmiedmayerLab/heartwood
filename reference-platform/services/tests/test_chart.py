@@ -652,8 +652,10 @@ def test_control_service_serves_only_https_with_a_certificate_of_the_platform_ca
 
 def test_gke_values_set_only_cluster_specific_keys() -> None:
     values = yaml.safe_load((_CHART / "values-gke.yaml").read_text(encoding="utf-8"))
-    assert set(values) <= {"storageClassName", "gpu", "sessions"}
+    assert set(values) <= {"storageClassName", "gpu", "sessions", "control"}
     assert set(values.get("sessions", {})) <= {"attemptStorageClass"}
+    assert set(values.get("control", {})) <= {"gateways"}
+    assert set(values.get("control", {}).get("gateways", {})) <= {"clusterServiceAnnotations"}
 
 
 def test_release_must_use_the_platform_namespace() -> None:

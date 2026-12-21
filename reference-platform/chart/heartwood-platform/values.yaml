@@ -135,6 +135,11 @@ control:
     # The addresses from which the data plane connects, whose proxy headers the gateways
     # accept.
     trustedProxySources: []
+    # The annotations that the cluster itself adds to every new Service, for example
+    # through a mutating webhook of the cloud provider. The control service creates its
+    # Services without annotations, and admission accepts a new Service of the control
+    # service only without annotations or with exactly these.
+    clusterServiceAnnotations: {}
     resources:
       requests:
         cpu: 100m
