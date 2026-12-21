@@ -374,7 +374,7 @@ def _stop_instances(deadline: float) -> tuple[list[str], list[tuple[str, str, st
     A listing that fails on a later page still returns the stops requested before it.
     """
     failures = []
-    stops = []
+    stops: list[tuple[str, str, str]] = []
     instances = compute_v1.InstancesClient()
     try:
         for scope, scoped in instances.aggregated_list(
