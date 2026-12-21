@@ -38,6 +38,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -239,14 +240,23 @@ def _registry_digest(reference: str) -> str | None:
 
 
 def _push_image(local: str, reference: str) -> str:
-    """Push a local image under a reference and return the digest the push reported."""
+    """Push a local image, retrying a missing blob while its tag is still absent."""
     _run(["docker", "tag", local, reference])
-    result = subprocess.run(["docker", "push", reference], capture_output=True, text=True)
-    output = result.stdout
-    print(output, end="")
-    if result.returncode != 0:
-        raise RecordError(f"the push of {reference} failed: {result.stderr.strip()}")
-    pushed = _PUSHED.findall(output)
+    for retry_delay in (2, 4, 0):
+        result = subprocess.run(["docker", "push", reference], capture_output=True, text=True)
+        print(result.stdout, end="")
+        if result.returncode == 0:
+            break
+        error = result.stderr.strip()
+        if not retry_delay or error.lower() != "unknown blob":
+            raise RecordError(f"the push of {reference} failed: {error}")
+        time.sleep(retry_delay)
+        if _registry_digest(reference) is not None:
+            raise RecordError(
+                f"{reference} exists after an unsuccessful push; refusing to replace it"
+            )
+        print(f"Retrying {reference} after the registry reported an unknown blob.", flush=True)
+    pushed = _PUSHED.findall(result.stdout)
     if not pushed:
         raise RecordError(f"the push of {reference} reported no digest")
     return str(pushed[-1])

@@ -88,6 +88,55 @@ def test_push_refuses_a_tag_that_names_another_digest() -> None:
         publish_images.push(_REGISTRY, _COMMIT, lambda _: next(tags), push_image)
 
 
+@pytest.mark.parametrize(
+    ("results", "existing", "expected_calls", "error"),
+    [
+        (["unknown blob", ""], None, 2, None),
+        (["unknown blob", "unknown blob", "unknown blob"], None, 3, "unknown blob"),
+        (["unauthorized"], None, 1, "unauthorized"),
+        (["unknown blob"], _digest(2), 1, "refusing to replace it"),
+    ],
+)
+def test_push_retries_only_a_missing_blob_for_an_unpublished_tag(
+    monkeypatch: pytest.MonkeyPatch,
+    results: list[str],
+    existing: str | None,
+    expected_calls: int,
+    error: str | None,
+) -> None:
+    local = "heartwood-hosted-gateway:publish"
+    target = f"{_REGISTRY}/heartwood-hosted-gateway:sha-{_COMMIT}"
+    tag_calls: list[list[str]] = []
+    push_calls: list[list[str]] = []
+    delays: list[float] = []
+    replies = iter(results)
+
+    def run(
+        arguments: list[str], *, capture_output: bool, text: bool
+    ) -> subprocess.CompletedProcess[str]:
+        assert capture_output
+        assert text
+        push_calls.append(arguments)
+        failure = next(replies)
+        output = "" if failure else f"latest: digest: {_digest(1)} size: 100"
+        return subprocess.CompletedProcess(arguments, int(bool(failure)), output, failure)
+
+    monkeypatch.setattr(publish_images, "_run", tag_calls.append)
+    monkeypatch.setattr(publish_images.subprocess, "run", run)
+    monkeypatch.setattr(publish_images.time, "sleep", delays.append)
+    monkeypatch.setattr(publish_images, "_registry_digest", lambda _reference: existing)
+
+    if error is None:
+        assert publish_images._push_image(local, target) == _digest(1)
+    else:
+        with pytest.raises(publish_images.RecordError, match=error):
+            publish_images._push_image(local, target)
+
+    assert tag_calls == [["docker", "tag", local, target]]
+    assert push_calls == [["docker", "push", target]] * expected_calls
+    assert delays == ([2] if existing else [2, 4][: expected_calls - 1])
+
+
 def test_an_unreadable_registry_stops_the_publication(monkeypatch: pytest.MonkeyPatch) -> None:
     def refused(arguments: list[str], **_: Any) -> subprocess.CompletedProcess[str]:  # noqa: ANN401
         return subprocess.CompletedProcess(arguments, 1, "", "ERROR: unauthorized")
