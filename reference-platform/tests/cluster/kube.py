@@ -67,6 +67,7 @@ class Cluster:
         actor: str | None = None,
         document: dict[str, Any] | None = None,
         text_input: str | None = None,
+        decode_errors: str = "strict",
     ) -> subprocess.CompletedProcess[str]:
         """Run kubectl, as a ServiceAccount when an actor is given."""
         command = ["kubectl", "--context", self.context]
@@ -78,6 +79,7 @@ class Cluster:
             input=text_input if document is None else json.dumps(document),
             capture_output=True,
             text=True,
+            errors=decode_errors,
             timeout=300,
         )
 
