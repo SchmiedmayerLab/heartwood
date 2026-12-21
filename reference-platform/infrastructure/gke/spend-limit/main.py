@@ -52,6 +52,8 @@ if TYPE_CHECKING:
 
 PROJECT = os.environ["LIMIT_PROJECT"]
 DEADLINE_SECONDS = 480
+# Leave time to suspend GKE even when listing VMs or requesting their stops is slow.
+VM_REQUEST_SECONDS = 60
 # A notification that is still being retried after this long is dropped, so it
 # cannot suspend the project again after the budget was raised. Notifications
 # arrive several times a day while the cost is at the limit.
@@ -378,6 +380,9 @@ def _stop_instances(deadline: float) -> tuple[list[str], list[tuple[str, str, st
         for scope, scoped in instances.aggregated_list(
             project=PROJECT, timeout=_timeout(deadline), retry=None
         ):
+            if time.monotonic() >= deadline:
+                failures.append("remaining VM stop requests")
+                break
             zone = scope.rsplit("/", 1)[-1]
             for instance in scoped.instances:
                 # GKE nodes go away with their node pool.
@@ -387,6 +392,9 @@ def _stop_instances(deadline: float) -> tuple[list[str], list[tuple[str, str, st
                     # Stopping would discard the local SSD data.
                     print(f"VM {instance.name} has a local SSD and was NOT stopped.")
                     continue
+                if time.monotonic() >= deadline:
+                    failures.append("remaining VM stop requests")
+                    return failures, stops
                 try:
                     operation = instances.stop_unary(
                         project=PROJECT,
@@ -445,11 +453,12 @@ def enforce_limit(cloud_event: CloudEvent) -> None:
         print("Ignored a notification older than 30 minutes.")
         return
     print(f"Budget reached; suspending compute in {PROJECT}.")
-    deadline = time.monotonic() + DEADLINE_SECONDS
+    started = time.monotonic()
+    deadline = started + DEADLINE_SECONDS
     clusters = container_v1.ClusterManagerClient()
     managers = compute_v1.InstanceGroupManagersClient()
     operations = compute_v1.ZoneOperationsClient()
-    failures, stops = _stop_instances(deadline)
+    failures, stops = _stop_instances(started + VM_REQUEST_SECONDS)
     failures += _suspend_clusters(clusters, managers, operations, deadline)
     # The stops are waited for after the node pools, so a slow stop does not use up the
     # time of the clusters.
