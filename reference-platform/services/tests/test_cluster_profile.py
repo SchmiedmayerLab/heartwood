@@ -123,7 +123,7 @@ def test_other_selectors_differ_from_the_gpu_selector() -> None:
     kind = {"heartwood.platform/simulated-gpu": "true"}
     assert other_selector("gpu", kind) == kind
     assert other_selector("gpu-false", kind) == {"heartwood.platform/simulated-gpu": "false"}
-    gke = {"cloud.google.com/gke-accelerator": "nvidia-l4", "cloud.google.com/gke-spot": "true"}
+    gke = {"cloud.google.com/gke-accelerator": "nvidia-l4"}
     for variant in ("gpu-and-host", "gpu-false", "host"):
         assert other_selector(variant, gke) != gke
 

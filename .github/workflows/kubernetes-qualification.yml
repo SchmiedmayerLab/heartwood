@@ -514,7 +514,7 @@ jobs:
           if [[ "${PUBLISHED}" == true ]]; then
             args=(--runtime-manifests "${output}/runtime-manifests.json")
           fi
-          python3 deploy/qualify-kubernetes-worker.py run --cluster heartwood --output "${output}" "${args[@]}"
+          python3 deploy/qualify-kubernetes-worker.py run --context kind-heartwood --output "${output}" "${args[@]}"
       - name: Verify the evidence for this commit
         if: matrix.stage == 'worker'
         run: >-

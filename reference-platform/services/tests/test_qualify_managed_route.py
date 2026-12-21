@@ -41,6 +41,8 @@ def _load() -> ModuleType:
 
 
 qualifier = _load()
+# Loading the tool makes its sibling modules importable.
+publishing = sys.modules["publish_images"]
 
 
 def _route(**changes: Any) -> Any:  # noqa: ANN401
@@ -260,7 +262,7 @@ def test_the_declared_token_limits_are_required(
     missing: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     arguments = {
-        "--cluster": "test",
+        "--context": "kind-test",
         "--output": "/nonexistent/route",
         "--base-url": "https://models.example.test/v1",
         "--model-id": "model-1",
@@ -417,3 +419,181 @@ def test_amounts_are_recorded_without_exponent() -> None:
     assert qualifier.amount_text("0.0000025") == "0.0000025"
     assert qualifier.amount_text(Decimal("5")) == "5"
     assert qualifier.amount_text("0.0") == "0"
+
+
+class _Nodes:
+    """A cluster whose nodes have the given provider identifiers."""
+
+    def __init__(self, context: str, *providers: str) -> None:
+        self.context = context
+        self.providers = providers
+        self.applied: list[dict[str, Any]] = []
+
+    def kubectl(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        assert arguments == ("get", "nodes", "--output=json")
+        items = [{"spec": {"providerID": provider}} for provider in self.providers]
+        return subprocess.CompletedProcess([], 0, stdout=json.dumps({"items": items}), stderr="")
+
+    def apply(self, *documents: dict[str, Any]) -> None:
+        self.applied.extend(documents)
+
+
+@pytest.mark.parametrize(
+    ("cluster", "installer"),
+    [
+        (_Nodes("kind-route", "kind://docker/route/route-control-plane"), "install-chart"),
+        (_Nodes("gke_project_zone_name", "gce://project/zone/node-1"), "helm-upgrade"),
+        (_Nodes("kind-route", "kind://docker/route/a", "gce://project/zone/b"), None),
+        (_Nodes("route", "kind://docker/route/route-control-plane"), None),
+    ],
+    ids=["kind", "gke", "mixed-nodes", "renamed-kind-context"],
+)
+def test_the_route_is_configured_with_the_installer_of_the_cluster(
+    monkeypatch: pytest.MonkeyPatch, cluster: _Nodes, installer: str | None
+) -> None:
+    values, prices = _installed()
+    commands: list[list[str]] = []
+
+    def run(arguments: list[str], **_options: Any) -> subprocess.CompletedProcess[str]:  # noqa: ANN401
+        commands.append(arguments)
+        return subprocess.CompletedProcess(arguments, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(qualifier, "installed_values", lambda _: values)
+    monkeypatch.setattr(qualifier, "_output", lambda _: json.dumps({"syntheticPrices": prices}))
+    monkeypatch.setattr(qualifier, "_run", run)
+    budget = qualifier.Budget(run=Decimal(5), project=Decimal(20))
+    if installer is None:
+        with pytest.raises(SystemExit, match="kind-NAME"):
+            qualifier.configure_route(cluster, _route(), budget)
+        assert commands == []
+        return
+    assert qualifier.configure_route(cluster, _route(), budget) == qualifier.deployed_images(values)
+    upgrade, restart, status = commands
+    if installer == "install-chart":
+        assert upgrade[:3] == ["bash", "reference-platform/cluster/install-chart.sh", "route"]
+    else:
+        helm = ["helm", "--kube-context", cluster.context, "--namespace", "heartwood-platform"]
+        assert upgrade[: len(helm) + 3] == [*helm, "upgrade", "heartwood-platform", str(_CHART)]
+        assert "--reuse-values" in upgrade
+        assert "--wait" in upgrade
+    assert upgrade[upgrade.index("--values") + 1].endswith("values.json")
+    kubectl = ["kubectl", "--context", cluster.context, "--namespace=heartwood-platform"]
+    assert restart == [*kubectl, "rollout", "restart", "deployment/litellm"]
+    assert status[: len(kubectl) + 2] == [*kubectl, "rollout", "status"]
+
+
+def _published() -> dict[str, Any]:
+    commit = "0123456789abcdef0123456789abcdef01234567"
+    return {
+        "commit": commit,
+        "source_ref": "refs/heads/gke-deployment",
+        "images": {
+            name: {
+                "repository": f"ghcr.io/example-owner/heartwood-{name}",
+                "tag": f"sha-{commit}",
+                "digest": "sha256:" + f"{index + 1:064x}",
+            }
+            for index, name in enumerate(publishing.IMAGES)
+        },
+        "worker_interpreter": "/opt/heartwood/python/bin/python3.12",
+    }
+
+
+def _installed_from(published: dict[str, Any]) -> dict[str, Any]:
+    """The user values of an installation from a record's published values."""
+    pins = qualifier.chart_pins(published)
+    return {
+        "images": {
+            name.removeprefix("images."): reference
+            for name, reference in pins.items()
+            if name.startswith("images.")
+        },
+        "control": {
+            "worker": {"image": pins["control.worker.image"]},
+            "modelRoute": {"binaries": [published["worker_interpreter"]]},
+        },
+        "sessions": {"stagingImages": [pins["control.worker.image"]]},
+    }
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        None,
+        "empty-openshell-repository",
+        "other-commit",
+        "other-image",
+        "unstaged-worker",
+        "other-staging-image",
+        "other-interpreter",
+        "openshell-repository",
+        "unpinned-image",
+    ],
+)
+def test_the_build_record_is_written_only_for_the_verified_published_images(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str | None
+) -> None:
+    published = _published()
+    path = tmp_path / "published-images.json"
+    path.write_text(json.dumps(published))
+    installed = _installed_from(published)
+    commit = published["commit"]
+    if change == "other-commit":
+        commit = "f" * 40
+    elif change == "other-image":
+        installed["images"]["litellm"] = "registry.test/litellm@sha256:" + "f" * 64
+    elif change == "unstaged-worker":
+        installed["sessions"]["stagingImages"] = ["registry.test/other"]
+    elif change == "other-staging-image":
+        installed["sessions"]["stagingImages"].append("registry.test/other")
+    elif change == "empty-openshell-repository":
+        installed["images"]["openshellRepository"] = ""
+    elif change == "openshell-repository":
+        installed["images"]["openshellRepository"] = "registry.test/openshell"
+    elif change == "unpinned-image":
+        installed["images"]["keycloak"] = "registry.test/keycloak@sha256:" + "f" * 64
+    elif change == "other-interpreter":
+        installed["control"]["modelRoute"]["binaries"] = ["/usr/bin/python3"]
+    attested: list[tuple[str, ...]] = []
+    monkeypatch.setattr(qualifier, "_clean_checkout", lambda: commit)
+    monkeypatch.setattr(qualifier, "verify_attestation", lambda *args: attested.append(args))
+    monkeypatch.setattr(qualifier, "installed_values", lambda _: installed)
+    cluster = _Nodes("gke_project_zone_name")
+    monkeypatch.setattr(qualifier, "Cluster", lambda _: cluster)
+    arguments = argparse.Namespace(
+        context=cluster.context,
+        published_images=path,
+        source_ref="refs/heads/gke-deployment",
+        repository="SchmiedmayerLab/heartwood",
+    )
+    if change not in {None, "empty-openshell-repository"}:
+        with pytest.raises(SystemExit, match=r"not built from|differ from the published"):
+            qualifier.record(arguments)
+        assert cluster.applied == []
+        return
+    qualifier.record(arguments)
+    assert attested == [
+        (str(path), "SchmiedmayerLab/heartwood", commit, "refs/heads/gke-deployment")
+    ]
+    (configmap,) = cluster.applied
+    assert configmap["metadata"] == {
+        "name": "managed-route-build",
+        "namespace": "heartwood-platform",
+    }
+    assert configmap["data"]["commit"] == commit
+    # A later run checks the installation against exactly these images.
+    assert json.loads(configmap["data"]["images"]) == qualifier.deployed_images(installed)
+
+
+def test_a_record_from_another_branch_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "published-images.json"
+    path.write_text(json.dumps(_published()))
+    monkeypatch.setattr(qualifier, "_clean_checkout", lambda: _published()["commit"])
+    monkeypatch.setattr(qualifier, "verify_attestation", lambda *_: pytest.fail("verified"))
+    arguments = argparse.Namespace(
+        context="gke-test", published_images=path, source_ref="refs/heads/main", repository="o/r"
+    )
+    with pytest.raises(SystemExit, match="only a record from"):
+        qualifier.record(arguments)

@@ -354,32 +354,45 @@ def verify_attestation(subject: str, repository: str, commit: str, ref: str) -> 
     )
 
 
-def values(record: dict[str, Any]) -> str:
-    """Return chart values that pin every image of a record by digest."""
+def chart_pins(record: dict[str, Any]) -> dict[str, str]:
+    """Return the chart value of each image of a record, by the value's dotted name."""
     pinned = {
         name: f"{image['repository']}@{image['digest']}" for name, image in record["images"].items()
     }
+    return {
+        "images.platformServices": pinned["platform-services"],
+        "images.openshellGateway": pinned["sandbox-gateway"],
+        "images.hostedGateway": pinned["hosted-gateway"],
+        "images.modelRuntime": pinned["runtime"],
+        "images.funnel": pinned["funnel"],
+        "images.litellm": pinned["litellm"],
+        "control.worker.image": pinned["worker"],
+    }
+
+
+def values(record: dict[str, Any]) -> str:
+    """Return chart values that pin every image of a record by digest."""
+    pins = chart_pins(record)
     header = _HEADER.format(commit=record["commit"])
     if "source_ref" in record:
         header += _BRANCH_HEADER.format(source_ref=record["source_ref"])
     return header + "\n".join(
         [
             "images:",
-            f"  platformServices: {pinned['platform-services']}",
-            f"  openshellGateway: {pinned['sandbox-gateway']}",
-            f"  hostedGateway: {pinned['hosted-gateway']}",
-            f"  modelRuntime: {pinned['runtime']}",
-            f"  funnel: {pinned['funnel']}",
-            f"  litellm: {pinned['litellm']}",
+            *(
+                f"  {name.removeprefix('images.')}: {reference}"
+                for name, reference in pins.items()
+                if name.startswith("images.")
+            ),
             "control:",
             "  worker:",
-            f"    image: {pinned['worker']}",
+            f"    image: {pins['control.worker.image']}",
             "  modelRoute:",
             "    binaries:",
             f"      - {json.dumps(record['worker_interpreter'])}",
             "sessions:",
             "  stagingImages:",
-            f"    - {pinned['worker']}",
+            f"    - {pins['control.worker.image']}",
             "",
         ]
     )
