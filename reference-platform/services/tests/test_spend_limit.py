@@ -170,6 +170,9 @@ class Instances:
         assert retry is None
         self.world.check_timeout(timeout)
         self.world.calls.append(("stop", zone, instance))
+        if instance in self.world.timed_out_stops:
+            self.world.clock += timeout
+            raise TimeoutError("VM stop deadline exceeded")
         if instance in self.world.refused_stops:
             raise RuntimeError("resource not ready")
         return SimpleNamespace(name=f"stop-{instance}")
@@ -212,6 +215,7 @@ class World:
         # Compute Engine operations that fail, and those that never end.
         self.failing_operations: set[str] = set()
         # VMs whose stop request fails.
+        self.timed_out_stops: set[str] = set()
         self.refused_stops: set[str] = set()
         self.running_operations: set[str] = set()
         # The clock at the last resize of each group.
@@ -507,6 +511,23 @@ def test_a_pool_with_one_group_above_zero_is_resized(function: ModuleType, world
 
     assert world.kinds().count("resize") == 2
     assert world.group_sizes == {"gpu-a": 0, "gpu-b": 0}
+
+
+def test_slow_vm_stop_requests_leave_time_for_gke(function: ModuleType, world: World) -> None:
+    names = [f"vm-{number}" for number in range(80)]
+    world.instances = [
+        ("zones/us-central1-a", SimpleNamespace(instances=[_instance(name) for name in names]))
+    ]
+    world.timed_out_stops = set(names)
+
+    with pytest.raises(RuntimeError, match="not suspended") as error:
+        function.enforce_limit(_event())
+
+    assert ("resize", "us-central1-a", "system-group", 0) in world.calls
+    assert ("resize", "us-central1-a", "gpu-group", 0) in world.calls
+    assert [call[2] for call in world.calls if call[0] == "stop"] == names[:2]
+    assert str(error.value) == "not suspended: vm-0, vm-1, remaining VM stop requests"
+    assert world.clock < function.DEADLINE_SECONDS
 
 
 def test_a_vm_with_local_ssd_a_node_and_a_stopped_vm_are_left(
