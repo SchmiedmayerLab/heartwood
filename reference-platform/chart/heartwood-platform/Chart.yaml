@@ -8,6 +8,6 @@ apiVersion: v2
 name: heartwood-platform
 description: Kubernetes reference platform for Heartwood with synthetic and open data.
 type: application
-version: 0.7.0
-appVersion: "0.7.0"
+version: 0.7.1
+appVersion: "0.7.1"
 kubeVersion: ">=1.30.0-0"

@@ -7,10 +7,12 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -40,7 +42,14 @@ from release_drills import (
 )
 from worker_model_profile import QualificationModelProfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "reference-platform/tools"))
+from publish_images import chart_pins, parse_record
+
+RELEASE = "heartwood-platform"
+OWNER_LABEL = "heartwood-qualification"
 BOUNDARY = "test_kubernetes_workflow_boundary_and_revocation/evidence.json"
+# The GitHub environment of the qualification, whose required reviewers approve each run.
+ENVIRONMENT = "gke-qualification"
 MODEL = "capable-model/model-qualification.json"
 
 
@@ -65,6 +74,207 @@ def write(path: Path, value: object) -> None:
 def fields(value: dict[str, Any], *keys: str) -> dict[str, Any]:
     """Select required fields from an observation."""
     return {key: value[key] for key in keys}
+
+
+def helm(*args: str) -> bytes:
+    """Keep release values and diagnostics out of the workflow log."""
+    return subprocess.check_output(
+        ["helm", "--kube-context", os.environ["KUBE_CONTEXT"], "--namespace", RELEASE, *args],
+        stderr=subprocess.DEVNULL,
+        timeout=900,
+    )
+
+
+def latest() -> tuple[int, str]:
+    """Include failed and pending revisions when checking for intervening installs."""
+    row = json.loads(helm("history", RELEASE, "--max=1", "--output=json"))[-1]
+    return int(row["revision"]), row["status"]
+
+
+def release_identity(revision: int) -> tuple[str, str]:
+    """Read only the UID and qualification label of Helm's release Secret."""
+    metadata = subprocess.check_output(
+        [
+            "kubectl",
+            "--context",
+            os.environ["KUBE_CONTEXT"],
+            "--namespace",
+            RELEASE,
+            "get",
+            f"secret/sh.helm.release.v1.{RELEASE}.v{revision}",
+            "-o",
+            f"jsonpath={{.metadata.uid}}:{{.metadata.labels.{OWNER_LABEL}}}",
+        ],
+        stderr=subprocess.DEVNULL,
+        timeout=30,
+    )
+    uid, owner = metadata.decode().split(":")
+    if not uid:
+        raise ValueError("missing Helm release identity")
+    return uid, owner
+
+
+def publication_pins(root: Path) -> dict[str, str]:
+    """Return only the public image pins and commit of the attested publication."""
+    publication = (root / "published-images.json").read_bytes()
+    if hashlib.sha256(publication).hexdigest() != os.environ["PUBLICATION_SHA256"]:
+        raise ValueError("attested publication changed")
+    record = parse_record(publication)
+    if record["commit"] != os.environ["GITHUB_SHA"]:
+        raise ValueError("publication differs from the dispatched candidate")
+    return chart_pins(record)
+
+
+def candidate_values(pins: dict[str, str], revision: int) -> dict[str, Any]:
+    """Check the installed source and every published chart pin before accepting a revision."""
+    values = json.loads(helm("get", "values", RELEASE, f"--revision={revision}", "--output=json"))
+    for key, expected in pins.items():
+        actual = values
+        for part in key.split("."):
+            actual = actual.get(part) if isinstance(actual, dict) else None
+        if actual != expected:
+            raise ValueError(f"installed candidate differs at {key}")
+    if values["images"].get("openshellRepository"):
+        raise ValueError("installed candidate overrides the OpenShell repository")
+    return values
+
+
+def values_digest(values: dict[str, Any]) -> str:
+    """Remember the original settings without persisting Helm values on the runner."""
+    return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
+
+
+def admit(root: Path) -> None:
+    """Record the rollback target before Helm can create a pending or failed revision."""
+    worker = root / "kubernetes-worker"
+    refs = read(worker / "images.json")["image_references"]
+    overlay = worker / "admission-values.json"
+    write(
+        overlay,
+        {
+            "control": {"worker": {"runtimeImages": read(worker / "runtime-manifests.json")}},
+            "sessions": {"stagingImages": [refs["worker"], refs["replacement_worker"]]},
+        },
+    )
+    revision, status = latest()
+    if status != "deployed":
+        raise ValueError("expected a deployed release")
+    uid, owner = release_identity(revision)
+    if owner:
+        raise ValueError("release already belongs to a qualification")
+    pins = publication_pins(root)
+    values = candidate_values(pins, revision)
+    if refs["worker"] != values["control"]["worker"]["image"]:
+        raise ValueError("staging worker differs from the candidate")
+    if release_identity(revision) != (uid, owner) or latest() != (revision, status):
+        raise ValueError("installation changed before admission")
+    write(
+        root / "admission.json",
+        {"revision": revision, "uid": uid, "digest": values_digest(values), "pins": pins},
+    )
+    helm(
+        "upgrade",
+        RELEASE,
+        "reference-platform/chart/heartwood-platform",
+        "--reuse-values",
+        "--values",
+        str(overlay),
+        "--labels",
+        f"{OWNER_LABEL}={os.environ['GITHUB_RUN_ID']}",
+        "--wait",
+        "--timeout=12m",
+    )
+    check_admission(root)
+
+
+def check_admission(root: Path, *, restore: bool = False) -> None:
+    """Only roll back the immediate successor created by this run on this installation."""
+    state = root / "admission.json"
+    if restore and not state.exists():
+        return
+    original = read(state)
+    target = original["revision"]
+    revision, status = latest()
+    if release_identity(target)[0] != original["uid"]:
+        raise ValueError("original installation was replaced")
+    if restore and (revision, status) == (target, "deployed"):
+        return  # The upgrade failed before Helm wrote a revision.
+    allowed = {"deployed", "failed", "pending-upgrade"} if restore else {"deployed"}
+    if (
+        revision != target + 1
+        or status not in allowed
+        or release_identity(revision)[1] != os.environ["GITHUB_RUN_ID"]
+    ):
+        raise ValueError("refusing an installation outside this qualification")
+    # Cleanup must work even when the local publication was lost or failed validation.
+    pins = original["pins"] if restore else publication_pins(root)
+    candidate_values(pins, revision)
+    if restore and values_digest(candidate_values(pins, target)) != original["digest"]:
+        raise ValueError("original Helm values changed before rollback")
+    if latest() != (revision, status):
+        raise ValueError("installation changed during qualification")
+    if restore:
+        helm("rollback", RELEASE, str(target), "--wait", "--timeout=12m")
+        restored = values_digest(candidate_values(pins, revision + 1))
+        if restored != original["digest"] or latest() != (revision + 1, "deployed"):
+            raise ValueError("original Helm values were not restored")
+
+
+def review(environment: dict[str, Any], approvals: list[dict[str, Any]]) -> str:
+    """Describe the review of a run in the qualification's environment, or fail without one.
+
+    The environment must require reviewers and must not let administrators bypass them,
+    and a reviewer must have approved the run in it. The workload identity provider admits
+    every job of the environment's workflow on main, so this review is what limits the runs
+    that act as the qualification identity.
+    """
+    rules = [
+        rule
+        for rule in environment.get("protection_rules") or []
+        if rule.get("type") == "required_reviewers" and rule.get("reviewers")
+    ]
+    if environment.get("name") != ENVIRONMENT or not rules:
+        raise ValueError(
+            f"The environment {ENVIRONMENT} requires no reviewers; add required reviewers "
+            "to it before a qualification."
+        )
+    # GitHub does not document how a bypass appears in a run's approvals, so the review
+    # counts only where administrators cannot bypass it.
+    if environment.get("can_admins_bypass") is not False:
+        raise ValueError(
+            f"The environment {ENVIRONMENT} lets administrators bypass its required "
+            "reviewers; turn that off (can_admins_bypass false) before a qualification."
+        )
+    approvers = sorted(
+        {
+            str((approval.get("user") or {}).get("login") or "")
+            for approval in approvals
+            if approval.get("state") == "approved"
+            and any(item.get("name") == ENVIRONMENT for item in approval.get("environments") or [])
+        }
+        - {""}
+    )
+    if not approvers:
+        raise ValueError(f"No reviewer approved this run in the environment {ENVIRONMENT}.")
+    self_review = "refused" if any(rule.get("prevent_self_review") for rule in rules) else "allowed"
+    return (
+        f"Approved in {ENVIRONMENT} by {', '.join(approvers)}; self-review is {self_review}, "
+        "and administrators may not bypass the review."
+    )
+
+
+def github(path: str) -> Any:  # noqa: ANN401
+    """Return the answer of the GitHub API to a GET request, with the job's token."""
+    return json.loads(subprocess.check_output(["gh", "api", path], timeout=60))
+
+
+def bind_candidate(root: Path) -> None:
+    """Refuse a different mounted worker before allowing collection to start."""
+    check_admission(root)
+    binding = bind()
+    if binding["worker_ref"] != publication_pins(root)["control.worker.image"]:
+        raise ValueError("deployed worker differs from the attested candidate")
+    write(root / "binding.json", binding)
 
 
 def bind() -> dict[str, Any]:
@@ -233,10 +443,15 @@ def assemble(
     version: str,
     run: int,
     routes: tuple[str, ...],
+    review: str,
 ) -> None:
-    """Verify and atomically assemble all records for this release producer."""
-    if output.exists() or run < 1:
-        raise ValueError("require a fresh destination and a producer run")
+    """Verify and atomically assemble all records for this release producer.
+
+    `review` is the line with which the run's review check described the approval; the
+    artifact keeps it in review.txt.
+    """
+    if output.exists() or run < 1 or not review.startswith(f"Approved in {ENVIRONMENT} by "):
+        raise ValueError("require a fresh destination, a producer run and its review")
     native = source / "gke-native"
     manifest = read(native / MANIFEST)
     if problems := verify(native, commit):
@@ -292,6 +507,7 @@ def assemble(
                 "run_id": run,
                 "run_attempt": 1,
                 "commit": commit,
+                "published_images_sha256": hashlib.sha256(published.read_bytes()).hexdigest(),
                 "release_version": version,
                 "model_route_requests": boundary["model_route_requests"],
                 "worker_routes": {k: outcomes[v] for k, v in boundary["route_probes"].items()},
@@ -363,17 +579,41 @@ def assemble(
                 "execution_id"
             ].startswith(f"{run}.1."):
                 raise ValueError("managed execution belongs to another producer")
+        (artifact / "review.txt").write_text(review.strip() + "\n")
         artifact.rename(output)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("bind", "assemble"))
-    parser.add_argument("--directory", required=True, type=Path)
+    parser.add_argument(
+        "operation", choices=("review", "admit", "bind", "verify", "restore", "assemble")
+    )
+    parser.add_argument("--directory", type=Path)
+    parser.add_argument("--review", type=Path, help="the file with the review check's line")
     args = parser.parse_args()
     root = args.directory
-    if args.operation == "bind":
-        write(root / "binding.json", bind())
+    if args.operation == "review":
+        repository, run = os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_RUN_ID"]
+        try:
+            line = review(
+                github(f"repos/{repository}/environments/{ENVIRONMENT}"),
+                github(f"repos/{repository}/actions/runs/{run}/approvals"),
+            )
+        except ValueError as error:
+            raise SystemExit(str(error)) from None
+        print(line)
+        if args.review is not None:
+            args.review.write_text(line + "\n")
+    elif root is None:
+        parser.error("--directory is required")
+    elif args.operation == "assemble" and args.review is None:
+        parser.error("--review is required for assemble")
+    elif args.operation == "admit":
+        admit(root)
+    elif args.operation in {"restore", "verify"}:
+        check_admission(root, restore=args.operation == "restore")
+    elif args.operation == "bind":
+        bind_candidate(root)
     else:
         assemble(
             root / "observations",
@@ -384,4 +624,5 @@ if __name__ == "__main__":
             tomllib.loads(Path("VERSION.toml").read_text())["version"],
             int(os.environ["GITHUB_RUN_ID"]),
             declared_routes(),
+            args.review.read_text(),
         )

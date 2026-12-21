@@ -45,7 +45,7 @@ _RESTORE_PLAN = f"{_REGION}/restorePlans/{_CLUSTER}"
 _CLUSTER_PATH = f"projects/{_PROJECT}/locations/{_LOCATION}/clusters/{_CLUSTER}"
 _NOW = datetime(2026, 12, 17, 12, 0, 5, tzinfo=UTC)
 _VERSION = "1.36.4-gke.1469000"
-_CHART = "heartwood-platform-0.7.0"
+_CHART = "heartwood-platform-0.7.1"
 _ISSUER = "https://keycloak.heartwood-platform.svc.cluster.local:8443/realms/heartwood"
 _POSTGRESQL = "registry.example.test/postgres@sha256:" + "1" * 64
 _PLATFORM, _SESSIONS = "heartwood-platform", "heartwood-sessions"

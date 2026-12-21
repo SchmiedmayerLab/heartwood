@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -108,6 +109,7 @@ def host_result(
         "host",
         "release_version",
         "commit",
+        "published_images_sha256",
         "workload",
         "supervisor",
         "worker_routes",
@@ -410,6 +412,9 @@ def producer_result(args: argparse.Namespace, capable: Sequence[dict[str, Any]])
         raise ValueError("missing GKE qualification for the declared GKE reference host")
     pins = candidate_images(args.published_images, args.commit)
     host = host_result(args.host_evidence, args.version, args.commit, pins, args.producer_run)
+    publication_sha256 = hashlib.sha256(args.published_images.read_bytes()).hexdigest()
+    if host["published_images_sha256"] != publication_sha256:
+        raise ValueError("GKE qualification used a different image publication")
     host["cases"] = native_host_cases(args.host_evidence.parent / "gke-native", host)
     return {
         "hosts": [host],

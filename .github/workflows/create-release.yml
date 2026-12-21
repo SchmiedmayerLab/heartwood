@@ -326,6 +326,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
+          test -s dist/agent-safety-drills.json
+          test -s dist/published-image-evidence.tar.gz
           main_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)"
           if [[ "${main_sha}" != "${GITHUB_SHA}" ]]; then
             echo "main advanced before draft creation" >&2
