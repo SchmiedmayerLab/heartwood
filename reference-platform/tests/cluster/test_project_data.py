@@ -494,7 +494,12 @@ def test_a_launch_fills_an_attachable_volume_with_the_projects_objects(
         assert code != 0
         assert "Read-only file system" in output
         code, output = _run(cluster, namespace, pod, "ls", "/data")
-        assert output.split() == [files[0].split("/")[0]]
+        listed = output.split()
+        if not cluster.on_kind:
+            # A file system on a block volume, such as a Persistent Disk, has lost+found at
+            # its root, which the worker's read-only mount shows beside the datasets.
+            listed = [name for name in listed if name != "lost+found"]
+        assert listed == [files[0].split("/")[0]]
 
 
 def test_a_second_launch_reuses_the_filled_volume(researcher: Researcher) -> None:

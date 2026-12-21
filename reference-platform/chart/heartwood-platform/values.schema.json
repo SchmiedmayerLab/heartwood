@@ -296,7 +296,7 @@
       "properties": {
         "url": {
           "type": "string",
-          "pattern": "^(https://[^/]+)?$"
+          "pattern": "^(https://[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:[0-9]{1,5})?)?$"
         },
         "verifyEmail": {
           "type": "boolean"
@@ -569,7 +569,8 @@
                 "name",
                 "namespace",
                 "className",
-                "listener"
+                "listener",
+                "certificateSecret"
               ],
               "properties": {
                 "create": {
@@ -589,6 +590,10 @@
                 "listener": {
                   "type": "string",
                   "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+                },
+                "certificateSecret": {
+                  "type": "string",
+                  "pattern": "^([a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?)?$"
                 }
               }
             },

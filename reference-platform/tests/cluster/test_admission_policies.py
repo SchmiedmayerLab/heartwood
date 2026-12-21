@@ -20,7 +20,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from kube import CONTROL, Cluster
+from kube import CONTROL, Cluster, require_refusal, without_node_topology
 from test_chart_data import _render_mounted
 
 _SESSION = "policytest"
@@ -381,14 +381,14 @@ def _expect(
     document: dict[str, Any],
     policy: str,
     message: str | None,
+    cluster_refusal: str | None = None,
 ) -> None:
     admitted, error = _request(cluster, actor, verb, document)
     if message is None:
         assert admitted, error
     else:
         assert not admitted
-        assert policy in error, error
-        assert message in error, error
+        require_refusal(cluster, error, policy, message, cluster_refusal=cluster_refusal)
 
 
 _OPENSHELL = _account("openshell", _NAMESPACE)
@@ -716,6 +716,9 @@ def test_control_scope_refuses_metadata_changes_of_the_node_reader_binding(
 
 _SERVICES = "ValidatingAdmissionPolicy 'heartwood-session-services'"
 _SERVICE = "has the type ClusterIP and no external address"
+# The refusal of the DenyServiceExternalIPs admission plugin, which GKE enables and which
+# answers before the platform's policy.
+_EXTERNAL_IPS_DENIED = "Use of external IPs is denied by admission control"
 
 
 def _service(**spec: Any) -> dict[str, Any]:  # noqa: ANN401
@@ -744,7 +747,8 @@ def test_session_services_stay_inside_the_cluster_network(
 ) -> None:
     # The control service holds the right to create Services in a session namespace
     # once its role is bound there, as the fixture does for this test.
-    _expect(cluster, CONTROL, "create", document, _SERVICES, message)
+    earlier = _EXTERNAL_IPS_DENIED if "externalIPs" in document["spec"] else None
+    _expect(cluster, CONTROL, "create", document, _SERVICES, message, earlier)
 
 
 def test_control_service_may_review_tokens(cluster: Cluster) -> None:
@@ -1068,15 +1072,25 @@ def test_staging_shape_claims(
 
 
 def test_staging_shape_refuses_changing_a_pod_to_another_image(cluster: Cluster) -> None:
+    found = cluster.kubectl("--namespace", _NAMESPACE, "get", "pod/hw-staging-probe", "-ojson")
+    assert found.returncode == 0, found.stderr
+    pod = json.loads(found.stdout)
+    # The update carries the labels that the pod was created with. A binding can add the
+    # node's topology labels, which the label rule refuses before the image rule; no
+    # gateway updates a staging pod, it only creates, reads, opens exec sessions into and
+    # deletes them.
+    pod["metadata"]["labels"] = without_node_topology(pod["metadata"]["labels"])
+    (container,) = [item for item in pod["spec"]["containers"] if item["name"] == "staging"]
+    container["image"] = "docker.io/library/busybox:1.37"
     result = cluster.kubectl(
         "--namespace",
         _NAMESPACE,
-        "set",
-        "image",
-        "pod/hw-staging-probe",
-        "staging=docker.io/library/busybox:1.37",
+        "replace",
         "--dry-run=server",
+        "--filename",
+        "-",
         actor=_GATEWAY,
+        document=pod,
     )
     assert result.returncode != 0
     assert _STAGING_SHAPE in result.stderr, result.stderr

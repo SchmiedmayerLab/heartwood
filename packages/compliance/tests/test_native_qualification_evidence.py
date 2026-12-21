@@ -1380,7 +1380,21 @@ def test_candidate_workflow_retains_the_checksummed_evidence(evidence: ModuleTyp
 def test_every_main_commit_completes_its_own_qualification() -> None:
     workflow = _workflow("native-qualification.yml")
 
-    assert workflow["on"] == {"push": {"branches": ["main"]}, "workflow_dispatch": ""}
+    assert workflow["on"] == {
+        "push": {"branches": ["main"]},
+        "workflow_dispatch": {
+            "inputs": {
+                "publish_branch_images": {
+                    "description": (
+                        "Publish the images of a commit on a branch other than main, "
+                        "after approval."
+                    ),
+                    "type": "boolean",
+                    "default": "false",
+                }
+            }
+        },
+    }
     assert workflow["permissions"] == {"contents": "read"}
     # A concurrency group keeps at most one pending run, so a newer commit would replace it.
     assert "concurrency" not in workflow
@@ -1470,8 +1484,16 @@ def test_published_images_are_attested_before_cluster_qualification() -> None:
     assert publish["needs"] == [
         "native-qualification",
         "evidence-attestation",
+        "branch-images-approval",
     ]
-    assert publish["if"] == "github.ref == 'refs/heads/main'"
+    # Main publishes after its evidence attestation; another branch only after approval.
+    assert publish["if"] == (
+        "!cancelled() && needs.native-qualification.result == 'success' && "
+        "((github.ref == 'refs/heads/main' && needs.evidence-attestation.result == 'success') || "
+        "needs.branch-images-approval.result == 'success')"
+    )
+    # Publishing from main needs no approval.
+    assert "environment" not in publish
     # The job that runs build code writes packages and never signs.
     assert publish["permissions"] == {"contents": "read", "packages": "write"}
     names = [step["name"] for step in publish["steps"]]
@@ -1483,14 +1505,62 @@ def test_published_images_are_attested_before_cluster_qualification() -> None:
     assert '--commit "${GITHUB_SHA}"' in steps["Build the images of the commit"]["run"]
     push = steps["Push the images under the commit tag"]["run"]
     assert '--registry "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"' in push
+    assert '--source-ref "${GITHUB_REF}"' in push
     assert attestation["needs"] == "publish-images"
-    assert attestation["if"] == "github.ref == 'refs/heads/main'"
+    # The attestation follows every publication, from main or after approval.
+    assert attestation["if"] == "${{ !cancelled() && needs.publish-images.result == 'success' }}"
     assert attestation["permissions"] == {"attestations": "write", "id-token": "write"}
     assert attestation["strategy"]["matrix"]["subject"] == [*tool.IMAGES, "record"]
     # The signing job checks out and runs nothing of the repository.
     (attest,) = attestation["steps"]
     assert attest["uses"].startswith("actions/attest@")
     assert set(attest["with"]) == {"subject-name", "subject-digest"}
+
+
+def test_branch_images_are_published_only_after_approval() -> None:
+    jobs = _workflow("native-qualification.yml")["jobs"]
+    approval = jobs["branch-images-approval"]
+
+    assert approval["needs"] == "native-qualification"
+    assert approval["if"] == (
+        "github.event_name == 'workflow_dispatch' && inputs.publish_branch_images && "
+        "github.ref != 'refs/heads/main' && startsWith(github.ref, 'refs/heads/')"
+    )
+    assert approval["environment"] == "branch-images"
+    assert approval["permissions"] == {}
+    assert all("uses" not in step for step in approval["steps"])
+    # Release evidence stays with main.
+    assert jobs["evidence-attestation"]["if"] == "github.ref == 'refs/heads/main'"
+    assert jobs["stage-receipt"]["if"] == (
+        "!cancelled() && needs.kubernetes-qualification.result == 'success' && "
+        "github.ref == 'refs/heads/main'"
+    )
+    assert jobs["verify-published-images"]["if"] == (
+        "${{ !cancelled() && needs.image-attestation.result == 'success' }}"
+    )
+    # publish-images always has a skipped ancestor, either the approval or the evidence
+    # attestation. Every job after it states its status condition, because the implicit
+    # success() would skip it.
+    downstream = {"publish-images"}
+    for _ in jobs:
+        for name, job in jobs.items():
+            needs = job.get("needs", [])
+            if set([needs] if isinstance(needs, str) else needs) & downstream:
+                downstream.add(name)
+    for name in downstream:
+        assert "!cancelled()" in jobs[name]["if"], name
+    assert downstream >= {
+        "image-attestation",
+        "verify-published-images",
+        "kubernetes-qualification",
+        "stage-receipt",
+    }
+    (verify,) = (
+        step["run"]
+        for step in jobs["verify-published-images"]["steps"]
+        if step.get("name") == "Verify image provenance and anonymous pull access"
+    )
+    assert '--source-ref "${GITHUB_REF}"' in verify
 
 
 _RELEASE_EVIDENCE = "Verify attested native qualification evidence"
@@ -2042,7 +2112,7 @@ def test_consistent_scenarios_from_another_workflow_run_are_refused(
     assert not (workspace / "dist" / _DRILL_ASSET).exists()
 
 
-@pytest.mark.parametrize("field", ["commit", "worker_digest"])
+@pytest.mark.parametrize("field", ["commit", "source_ref", "worker_digest"])
 def test_release_checks_the_independent_published_image_record(
     evidence: ModuleType, tmp_path: Path, field: str
 ) -> None:
@@ -2051,11 +2121,15 @@ def test_release_checks_the_independent_published_image_record(
     record = json.loads(published.read_text())
     if field == "commit":
         record["commit"] = _OTHER_COMMIT
+    elif field == "source_ref":
+        record["source_ref"] = "refs/heads/topic"
     else:
         record["images"]["worker"]["digest"] = "sha256:" + "f" * 64
     published.write_text(json.dumps(record))
     completed = _run_release_steps(workspace, environment, _RELEASE_STEPS)
     assert completed.returncode != 0
+    if field == "source_ref":
+        assert "published image record is not from main" in completed.stderr
     assert not (workspace / "dist" / _DRILL_ASSET).exists()
 
 
@@ -2630,6 +2704,7 @@ def test_gke_host_records_the_live_workload_and_outside_control(
         "attestation",
         "record",
         "record-commit",
+        "record-branch",
     ],
 )
 def test_gke_selects_candidate_publication_in_a_fresh_directory(
@@ -2681,11 +2756,14 @@ def test_gke_selects_candidate_publication_in_a_fresh_directory(
     }
     if change == "record":
         del images["funnel"]
-    (tmp_path / "publication").write_text(
-        json.dumps(
-            {"images": images, "commit": published_commit, "worker_interpreter": "/bin/python"}
-        )
-    )
+    publication = {
+        "images": images,
+        "commit": published_commit,
+        "worker_interpreter": "/bin/python",
+    }
+    if change == "record-branch":
+        publication["source_ref"] = "refs/heads/topic"
+    (tmp_path / "publication").write_text(json.dumps(publication))
     gh = tmp_path / "gh"
     gh.write_text("""#!/bin/bash
 set -eu
@@ -2736,7 +2814,7 @@ esac
     else:
         assert completed.returncode != 0
         assert not (tmp_path / "pulls").exists()
-        if change in {"attestation", "record", "record-commit"}:
+        if change in {"attestation", "record", "record-commit", "record-branch"}:
             assert calls[1:] == ["run download", "attestation verify"]
         else:
             assert len(calls) == 1

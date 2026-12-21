@@ -19,14 +19,14 @@ It is kept apart from the Heartwood application packages under `packages/`.
 | Path | Content |
 |---|---|
 | `chart/heartwood-platform/` | Helm chart of the platform; `values-kind.yaml` and `values-gke.yaml` hold the cluster-specific values |
-| `cluster/` | kind cluster fixture: configuration, creation and deletion scripts, the network policy controls and the chart installation script |
+| `cluster/` | The kind cluster fixture with its configuration, creation and deletion scripts and chart installation script, and for any cluster the [cluster prerequisites](#cluster-prerequisites), the node requirement check and the network policy controls |
 | `images/funnel/` | Build of the Funnel image: `funnel.json` with the pinned source and its recorded patches, the patches and the `Dockerfile` |
 | `images/litellm/` | Docker build context for the platform proxy, based on the pinned non-root LiteLLM release |
 | `infrastructure/gke/` | OpenTofu configuration of the GKE cluster and the spend limit function of its project; see its [README](infrastructure/gke/README.md) |
 | `services/` | Python project `heartwood-reference-platform` with its own `pyproject.toml` and `uv.lock`; package `heartwood_platform` in `src/`, service and chart template tests in `tests/`, and the `Dockerfile` of the platform services image |
 | `tests/cluster/` | Tests that run against a cluster with the chart installed |
 | `tests/gateway/` | Tests that run a Heartwood gateway against the platform services in one process, in the application workspace |
-| `tools/` | `check_cloud_boundary.py`, the cloud boundary check, `render_openshell.py` with its values file, `prepare_funnel.py`, which prepares the Funnel build, `publish_images.py`, which publishes the platform images and pins them in chart values, and `gke_project.py`, which prepares a Google Cloud project for the GKE configuration and reports its cost |
+| `tools/` | `check_cloud_boundary.py`, the cloud boundary check, `render_openshell.py` with its values file, `prepare_funnel.py`, which prepares the Funnel build, `publish_images.py`, which publishes the platform images and pins them in chart values, `gke_project.py`, which prepares a Google Cloud project for the GKE configuration and reports its cost, and `gke_deployment.py`, which deploys the platform on GKE and removes it |
 
 ## Separation Rules
 
@@ -70,7 +70,7 @@ The platform is for synthetic and open data only, as [Permitted Data](#permitted
 | Job service | With `projects`, one StatefulSet that serves HTTPS on port 8443, with the MCP tools of batch tasks, see [Job Service](#job-service) |
 | Job executors | With `jobs.executor` set to `funnel`, one Funnel server from `images.funnel` for each project in `hw-jobs-<project>`, see [Job Executors](#job-executors) |
 | versitygw | S3-compatible object store that serves HTTPS on port 7070, with one bucket `hw-project-<id>` for each entry in `projects` |
-| Platform certificate authority | Secret `platform-ca` with the key, ConfigMap `platform-ca` with the certificate, which the control service copies into each session namespace and each gateway Secret, and the Secrets `keycloak-tls`, `heartwood-control-tls`, `heartwood-data-tls`, `versitygw-tls`, `litellm-tls`, `heartwood-jobs-tls`, `synthetic-model-tls`, `llama-server-tls` and `heartwood-console-tls` with the serving certificates of those services, with `control.gateways.gateway.create` the Secret `heartwood-sessions-tls` with the certificate of the session hosts and the console host, and the Secret `funnel-server-tls` of each project's Funnel server |
+| Platform certificate authority | Secret `platform-ca` with the key, ConfigMap `platform-ca` with the certificate, which the control service copies into each session namespace and each gateway Secret, and the Secrets `keycloak-tls`, `heartwood-control-tls`, `heartwood-data-tls`, `versitygw-tls`, `litellm-tls`, `heartwood-jobs-tls`, `synthetic-model-tls`, `llama-server-tls` and `heartwood-console-tls` with the serving certificates of those services, with `control.gateways.gateway.create` and without `control.gateways.gateway.certificateSecret` the Secret `heartwood-sessions-tls` with the certificate of the session hosts, the console host and the host of a public `keycloak.url`, and the Secret `funnel-server-tls` of each project's Funnel server |
 | Session roles | Six fixed ClusterRoles for session namespaces, the ServiceAccount and rights of the control service, and the ServiceAccount `heartwood-operator`, which identifies platform operators at the control service and has no Kubernetes rights |
 | Admission policies | `heartwood-control-scope`, `heartwood-staging-shape`, `heartwood-staging-names`, `heartwood-session-services`, `heartwood-control-gateways`, `heartwood-session-routes`, `heartwood-project-data-copy` and `heartwood-funnel-worker-jobs` |
 | OpenShell objects | `files/openshell-session.json`, the objects of one session namespace |
@@ -103,7 +103,9 @@ Keycloak reads its certificate files again every minute, so it serves a new cert
 After a new CA, the control and data services and running gateways need a restart once Keycloak and the control service serve the new certificates.
 versitygw reads its certificate at start, so it needs a restart after its certificate is replaced.
 The copies of the CA certificate in session namespaces and gateway Secrets are rewritten at the next launch of each session.
-A `keycloak.url` with another host name needs a certificate for that name, which the chart does not create.
+A `keycloak.url` with another host name needs a listener certificate for that name, which [Access From Outside the Cluster](#access-from-outside-the-cluster) describes.
+With a `keycloak.url`, the control service writes `provider_url` with Keycloak's in-cluster address `https://keycloak.heartwood-platform.svc.cluster.local:8443/realms/heartwood` into each gateway's `[identity]` table, so a gateway reads discovery, tokens and keys there with the platform CA and sends the browser to the public issuer.
+The other platform services call Keycloak at its in-cluster address in any case and compare only the issuer.
 
 ### Keycloak Realm
 
@@ -120,6 +122,15 @@ Helm generates the password of each account at the first installation and stores
 The Job `keycloak-bootstrap` disables the temporary administrator that Keycloak creates at its first start.
 Keycloak skips the import when the realm exists, so a later change to the realm needs a temporary administrator from `kc.sh bootstrap-admin`.
 An account added to `researchers` after the first installation gets a password in the Secret and no account in Keycloak until it is created that way.
+
+A new realm has brute-force detection turned on with a temporary lockout.
+From the fifth failed sign-in of an account, Keycloak refuses that account's sign-ins for one minute after each failure, one minute longer for every five failures, up to fifteen minutes; two failures within one second also lock it for a minute.
+A successful sign-in or twelve hours without a failure reset the count.
+The lockout is never permanent, so failed sign-ins by someone else delay an account's sign-in by at most fifteen minutes at a time and cannot disable it.
+An administrator unlocks an account early in the administration console or with `kcadm.sh`.
+No client of a new realm accepts the password grant (direct access grants): the realm file lists Keycloak's built-in client `admin-cli` without it, and Keycloak creates the other built-in clients, `account`, `account-console`, `broker`, `realm-management` and `security-admin-console`, without it.
+The platform signs people in only with the authorization code flow and the device authorization grant, and its services use client credentials and token exchange.
+A realm that exists keeps its settings, so an existing installation keeps brute-force detection off and the password grant of `admin-cli` until an administrator changes them in Keycloak.
 
 ### Control Service
 
@@ -196,14 +207,16 @@ The chart configures it from these values:
 | `control.gateways.gateway.name`, `gateway.namespace` | The Gateway to which the routes attach; with `create`, in the release namespace |
 | `control.gateways.gateway.className` | The GatewayClass of the chart's Gateway |
 | `control.gateways.gateway.listener` | The listener of the Gateway that every route names |
+| `control.gateways.gateway.certificateSecret` | A `kubernetes.io/tls` Secret in the release namespace that every listener of the chart's Gateway presents; empty selects the generated `heartwood-sessions-tls` |
 | `control.gateways.dataPlane.namespace`, `dataPlane.podLabels` | The pods of the Gateway data plane, which alone reach a gateway's web port |
 | `control.gateways.trustedProxySources` | The addresses of the data plane, from which a gateway accepts proxy headers |
 | `control.gateways.clusterServiceAnnotations` | The annotations that the cluster adds to every new Service; admission accepts a new Service of the control service only without annotations or with exactly these |
 | `control.gateways.resources`, `storage` | The resources of a gateway container and the size and StorageClass of its volume claim |
 | `control.gateways.limits`, `sweepSeconds` | The idle shutdown below |
 
-With `gateway.create`, the chart's Gateway serves HTTPS on port 443 for `*.<sessionDomain>` with a certificate of the platform CA in the Secret `heartwood-sessions-tls` and accepts routes from `heartwood-sessions` only.
-The certificate is valid for 825 days and kept on upgrades while the CA and the domain stay; deleting the Secret and upgrading the chart issues a new one.
+With `gateway.create`, the chart's Gateway serves HTTPS on port 443 for `*.<sessionDomain>` and accepts routes from `heartwood-sessions` only.
+Its listeners present the certificate in the Secret `gateway.certificateSecret`, or else one that the chart generates from the platform CA in the Secret `heartwood-sessions-tls`.
+The generated certificate is valid for 825 days and kept on upgrades while the CA and the host names stay; deleting the Secret and upgrading the chart issues a new one.
 
 `session.launch` prepares the session, as [Session Namespaces](#session-namespaces) describes, and then creates five objects in `heartwood-sessions`, each named after the session:
 
@@ -252,6 +265,48 @@ A gateway whose pod failed or exited is stopped at the next check.
 Each stop is journaled as `session.stop` with the actor and channel `platform`, the `session`, and the rule (`idle`, `review-limit`, `maximum-duration` or `pod-failed`) as reason, and it keeps the volume claim, the namespace and the OpenShell gateway.
 A stop that fails is tried again after 15 minutes.
 Exhausting the session's inference reservation stops no gateway; the session's key budget stops its model calls.
+
+#### Access From Outside the Cluster
+
+With the defaults, Keycloak's address is its in-cluster name and the listener certificate comes from the platform CA, so only clients in the cluster that trust that CA sign in.
+For people outside the cluster, the operator chooses three host names and sets these values, the last one with `control.gateways.gateway.create`:
+
+| Value | Content |
+|---|---|
+| `console.host` | The console's host, such as `console.dev.example.org` |
+| `control.gateways.sessionDomain` | The domain of the session hosts, such as `sessions.dev.example.org` |
+| `keycloak.url` | `https://` and Keycloak's host, such as `https://id.dev.example.org`, outside the session domain and other than the console's host |
+| `control.gateways.gateway.certificateSecret` | A Secret with a publicly trusted certificate for `*.<sessionDomain>`, `console.host` and Keycloak's host |
+
+The DNS records of `console.host`, Keycloak's host and `*.<sessionDomain>` name the external address of the Gateway.
+The operator provides the certificate Secret and replaces it before it expires.
+
+With `keycloak.url` and `gateway.create`, the chart adds to its Gateway a listener `keycloak` for Keycloak's host, which accepts routes from the release namespace only, and an HTTPRoute `keycloak` to the Keycloak Service for these path prefixes:
+
+| Path prefix | Use |
+|---|---|
+| `/realms/heartwood/protocol/openid-connect` | Authorization, token, keys, sign-out and device authorization endpoints |
+| `/realms/heartwood/login-actions` | The login forms and their actions |
+| `/realms/heartwood/device` | The verification page of a device sign-in |
+| `/realms/heartwood/.well-known` | The discovery document |
+| `/resources` | The theme files of the login pages |
+
+The administration console under `/admin`, the admin REST API, the realm `master`, the account console and client registration have no route, so they stay reachable only inside the cluster.
+The token endpoint is reachable from outside, as the device sign-in of the command line needs it.
+It accepts no password grant in a new realm, and the login form is subject to the realm's brute-force detection, as [Keycloak Realm](#keycloak-realm) describes; an existing realm keeps its settings, so an administrator applies them before Keycloak's host is published.
+The BackendTLSPolicy `keycloak` verifies Keycloak's serving certificate for `keycloak.heartwood-platform.svc.cluster.local` against the platform CA, and Keycloak's network policy admits the pods of `control.gateways.dataPlane` on port 8443.
+The chart sets no proxy header option on Keycloak, so Keycloak trusts no `Forwarded` or `X-Forwarded-*` header and takes the addresses it issues from `keycloak.url` in `KC_HOSTNAME`.
+The chart refuses a `keycloak.url` whose host is not a lowercase DNS name.
+With `gateway.create`, it also refuses a Keycloak host inside the session domain, where the wildcard listener and session routes would claim it, one that equals `console.host`, and a `keycloak.url` with a port.
+When the operator provides the Gateway, the chart writes `provider_url` but no listener, route, BackendTLSPolicy or network policy rule for Keycloak.
+The operator then adds a listener for Keycloak's host, a route limited to the path prefixes above, a BackendTLSPolicy against the ConfigMap `platform-ca` with the host name `keycloak.heartwood-platform.svc.cluster.local`, and a NetworkPolicy that admits the data plane to Keycloak on port 8443.
+
+Researcher identifiers and the actors of gateway records derive from the issuer, so changing `keycloak.url` on an existing installation separates later records from earlier ones of the same person; set it before the first installation.
+
+When the console and the session hosts share a registrable domain, as in the example, they belong to the same site, and `SameSite=Strict` does not keep a session page's requests from carrying the console's cookie.
+The console and the gateways set `__Host-` cookies, which have no `Domain` attribute, so a session host can neither set nor overwrite the console's cookies.
+Every state-changing console request with the session cookie needs an `Origin` exactly equal to the console's origin, a JSON body and the session's CSRF token, as [Console Requests](../documentation/operate/security.md#console-requests) on the security page describes.
+Keycloak's host is in the same site as the session hosts when it shares their registrable domain as well; session hosts under a registrable domain of their own put the console and Keycloak on another site.
 
 #### Session States
 
@@ -469,7 +524,7 @@ Every price applies to every project, because `SkuPriceEligibility` must be `{"I
 
 The chart runs the platform console from the platform services image, on the host `console.host`, behind the Gateway of `control.gateways`.
 `console.host` has no default, and the chart does not render without it.
-Its HTTPRoute attaches to the Gateway's listener `console.listener`; when the chart creates the Gateway, it adds that listener for the host, with a certificate of the platform CA that also names the session hosts.
+Its HTTPRoute attaches to the Gateway's listener `console.listener`; when the chart creates the Gateway, it adds that listener for the host, with the certificate of the session hosts' listener.
 The route allows a request 90 seconds, longer than the 60 seconds that the console waits for the control service, because a session launch or deletion takes longer than the data plane's default timeout.
 The data plane verifies the console's serving certificate against the platform CA, as for the session gateways.
 The console is one replica and keeps its sessions in memory, so a restart signs everyone out.
@@ -712,7 +767,7 @@ CPU tasks receive no GPU toleration and no node selector.
 The worker and the executor of a task share its ReadWriteOnce workspace claim, so the executor template requires the node of the task's worker pod through a pod affinity on its role and task labels.
 A GPU task therefore runs on one GPU node, and a CPU task on one node without the GPU taint.
 An executor that does not fit on its worker's node waits for that node; the cluster autoscaler cannot help, because a new node does not satisfy the affinity.
-The kind platform stage covers this placement with a simulated GPU node; it has not run on GKE.
+The kind platform stage covers this placement with a simulated GPU node; with the GKE profile of the cluster tests, the same tests select the nodes of the installed `gpu.nodeSelector`, see [Cluster Tests on GKE](#cluster-tests-on-gke).
 Worker and executor run as root in their own user namespaces, without capabilities and without privilege escalation; the server runs as a non-root user.
 
 The ValidatingAdmissionPolicy `heartwood-funnel-worker-jobs` applies to the Jobs that a `funnel-worker` ServiceAccount creates in a jobs namespace.
@@ -1048,9 +1103,14 @@ python3 reference-platform/tools/publish_images.py values "${TMPDIR:-/tmp}/publi
 `publish_images.py values` checks that the record names every image under the commit's tag by digest, runs `gh attestation verify` for the record and for each digest, bound to the Native Qualification workflow, the main branch and the commit, and only then writes the file.
 The change names the commit and the run.
 
+For images that a manual run published from another branch, pass `--source-ref refs/heads/<branch>` and an `--output` file outside the chart.
+The tool then requires the record's `source_ref` to name that branch, verifies the attestations against it, and states the branch in the header of the written file.
+Without `--source-ref`, it accepts only a record from main, as the release workflows do.
+
 The workflow's `publish-images` job runs `publish_images.py build` and then `publish_images.py push`, and logs in to the registry between the two.
 `build` requires a checkout of the commit without changes to tracked files and builds the images as the qualification does.
 `push` refuses to replace an existing `sha-<commit>` tag, fails when the registry cannot be read, and writes the record `published-images.json` with the digest that each push reported.
+With `--source-ref` naming a branch other than main, the record names that branch in `source_ref`.
 
 ## Funnel Image
 
@@ -1081,7 +1141,7 @@ python3 reference-platform/tools/prepare_funnel.py "${TMPDIR:-/tmp}/funnel-conte
 ## Checks
 
 The [Reference Platform workflow](../.github/workflows/reference-platform.yml) runs the cloud boundary check, the offline OpenTofu checks, the platform service checks, the chart template tests, the OpenShell render comparison, and the Funnel build with the tests of its patched packages.
-The OpenTofu checks include `tofu test`, which plans the GKE configuration against a mock provider and checks its network policy enforcement, Workload Identity, node metadata, node service account role, GPU node pool taint and the absence of service account keys.
+The OpenTofu checks include `tofu test`, which plans the GKE configuration against a mock provider and checks its network policy enforcement, Workload Identity, node metadata, node service account role, GPU node pool taint, Gateway address, DNS records, DNS-01 identity and the absence of service account keys.
 The workflow also renders the chart with `values-gke.yaml`, stand-in Gateway and console values and a project with the GPU entitlement, and validates the objects with kubeconform in strict mode against the JSON schemas of the Kubernetes 1.36 API, the control plane version of the GKE configuration.
 Those schemas have no Gateway API kinds, so kubeconform skips the console's HTTPRoute and BackendTLSPolicy, and the chart tests check their shape.
 To run the same checks locally, with Helm and OpenSSL installed:
@@ -1146,7 +1206,7 @@ The block runs the modules of the workflow's platform stage.
 The modules that it leaves out, as the workflow's hosted, end-to-end and gateways stages run them, use Heartwood gateways that serve researchers, which require an OpenShell gateway with the recorded patches, so they run with the images of [Worker Qualification](#worker-qualification).
 `test_hosted_worker.py` and `test_end_to_end.py` also need the worker image in `control.worker.image` and its interpreter in `control.modelRoute.binaries`.
 
-`create-cluster.sh` installs Calico and the Agent Sandbox controller from pinned manifests whose SHA-256 digests it verifies.
+`create-cluster.sh` installs Calico from a pinned manifest whose SHA-256 digest it verifies, and the cluster prerequisites with `install-prerequisites.sh`.
 It also starts a registry on the kind network.
 The nodes reach it as `<name>-registry.internal`, a host name with a dot, which the worker deployment requires of an image repository.
 `push-image.sh` pushes a local image to that registry and prints the reference by digest under which the cluster pulls it.
@@ -1156,10 +1216,11 @@ It has no GPU, so an executor container runs there as on any other node.
 The control plane node then carries no taint, so every other workload runs there.
 The local volumes of the cluster are bound to one node, so a worker and an executor of one task on different nodes cannot both start.
 The platform stage of the Kubernetes qualification creates its cluster with this option.
-`create-cluster.sh` also installs Envoy Gateway v1.10.0 from its pinned release manifest, with the controller and data plane images pinned by digest and the Gateway API resources, and the GatewayClass `heartwood`, whose data plane Service `heartwood-sessions-gateway` in `envoy-gateway-system` receives the session hosts `<session>.sessions.heartwood.test` and the console host `console.sessions.heartwood.test` through the cluster's DNS.
+On kind, the data plane Service `heartwood-sessions-gateway` in `envoy-gateway-system` is of type `ClusterIP` and receives the session hosts `<session>.sessions.heartwood.test` and the console host `console.sessions.heartwood.test` through the cluster's DNS.
 `values-kind.yaml` lets the control service run the session gateways behind the chart's Gateway, with the console at `console.sessions.heartwood.test`, and sets `control.recentSignInSeconds` to 60.
 Its projects demo, other and small keep the long session limits of `control.gateways.limits`, so the checks of a running gateway finish before any stop; in project idle, idle gateways and gateways with only old reviews stop after two minutes, and in project brief a session reaches its maximum duration after seven minutes.
 The third researcher is a member of project demo only, and the fourth researcher, `researcher-four`, is a member of no project.
+`tests/cluster/values-fixtures.yaml` holds the same projects, researchers, limits and model routes without the settings of the kind cluster, for a test installation on another cluster; a chart test keeps it equal to `values-kind.yaml` without those settings.
 `test_hosted_gateways.py`, `test_console_sign_in.py`, `test_console_sessions.py`, `test_platform_commands.py`, `test_console_requests.py` and `test_gateway_lifetimes.py` check the session gateways and the console.
 `test_hosted_gateways.py` launches a session of project `demo` with a console token and checks its five objects, the sign-in at the session host through the route with `__Host-` cookies, the refusal of a second researcher there, the end of an open event stream and of the sign-in within the check interval after a sign-out in the console in the same browser, the activity report over mutual TLS from the control service, the network policies of both ports after their positive controls, the admission of the gateway pods, routes, Services and BackendTLSPolicies with one refusal for each condition, the restore of a deleted route after a restart of the control service without a restart of the gateway, a launch interrupted by a restart right after it wrote the gateway Secret, and that the ServiceAccounts of the data plane pods and of the console cannot read Secrets, pods or volume claims in `heartwood-sessions`.
 `test_console_sign_in.py` checks the console's cookies and response headers through the route, the refusal of a change without each CSRF protection, the refusal of a non-member at the control service, also for a forged request that names another researcher's session and for the same request with a console token sent to the control service directly, the refusal of an administrator change and of a decision on a waiting request after the bound, also with a command line token taken before it, and their acceptance after a fresh sign-in that shows the password form, a command line token for the console alone and the refusal of a project token, a console sign-in and a command line token of an account created through Keycloak's admin API with a temporary administrator client, a sign-out that ends the Keycloak session, and that the console's account has no rights and its pod mounts only its client secret and serving certificate.
@@ -1170,7 +1231,7 @@ It also exercises a registry-only project created and funded through the console
 `test_gateway_lifetimes.py` keeps a server-sent event stream and a WebSocket open through the route, runs a synthetic agent turn without browser traffic over several idle limits, and checks the idle, review-limit and maximum-duration stops; `HEARTWOOD_CONNECTION_SECONDS` and `HEARTWOOD_TURN_SECONDS` set how long the streams stay open and the turn runs, and the [Kubernetes Qualification workflow](../.github/workflows/kubernetes-qualification.yml) sets both.
 It also checks that a session key whose budget ends stops model calls while the researcher can still decide an open review, review an outside operation, release its result and export the audit log.
 For the stop of a gateway while the job service holds an approved submission, the test stops the project's Funnel server and then the job service with SIGSTOP through `docker exec` on the kind node; the next launch records the operation as `unknown` before the next agent turn, and once the job service continues, the gateway observes the completed task without submitting it again.
-`network-policy-controls.sh` runs a reachable-connection control and two blocked-connection controls, one denied by an ingress policy and one by an egress policy.
+`network-policy-controls.sh` runs in the context `kind-<name>`, or in the context given with `--context`, a reachable-connection control and two blocked-connection controls, one denied by an ingress policy and one by an egress policy.
 A blocked control passes only after three consecutive connection timeouts.
 The reachable control then runs again, and after the policies are deleted both blocked pods must connect.
 The script writes `network-policy-controls.json` and exits with an error unless every control has its expected result.
@@ -1204,6 +1265,35 @@ The tests check the batch job's result in the project's bucket and that the prop
 The second researcher is refused the first researcher's sessions, the dataset of project other and the first researcher's jobs, and the tokens of a demo session reach neither the dataset nor the jobs of project other.
 The session's audit export verifies with the application's verifier and names the researcher by the keyed actor, never by subject or user name, and deleting the session settles its inference reservation.
 A console sign-out ends the researcher's gateway sign-ins within the gateways' check interval.
+
+### Cluster Prerequisites
+
+Every cluster of the platform, kind and GKE alike, runs the same prerequisites from one list of pinned sources in `cluster/prerequisites.sh`.
+Each manifest is downloaded from its release and verified against its SHA-256 digest, and each image that a manifest names by tag is pinned by the digest of its multi-platform index.
+
+| Prerequisite | Version | Namespace | Installed |
+|---|---|---|---|
+| Agent Sandbox controller | v1.0.3 | `agent-sandbox-system` | Always |
+| Envoy Gateway with the Gateway API resources | v1.10.0, data plane Envoy v1.40.2 | `envoy-gateway-system` | Always |
+| cert-manager | v1.21.3 | `cert-manager` | With `--dns01` |
+
+```bash
+bash reference-platform/cluster/install-prerequisites.sh CONTEXT [--load-balancer ADDRESS] [--dns01 PROJECT ZONE ACCOUNT]
+bash reference-platform/cluster/remove-prerequisites.sh CONTEXT
+bash reference-platform/cluster/check-node-requirements.sh CONTEXT PIDS
+```
+
+`install-prerequisites.sh` also creates the GatewayClass `heartwood` with the EnvoyProxy `heartwood`, which names the data plane Service `heartwood-sessions-gateway`.
+That Service is of type `ClusterIP`, or with `--load-balancer` of type `LoadBalancer` at the given reserved address.
+With `--dns01`, the script installs cert-manager, lets its controller act as the Google service account `ACCOUNT` through Workload Identity, and creates the ClusterIssuers `letsencrypt` and `letsencrypt-staging`, which answer DNS-01 challenges in the Cloud DNS zone `ZONE` of the project `PROJECT`.
+A repeated run applies the same objects again: objects in place stay as they are, and the certificate Job of Envoy Gateway, which deletes itself after it ran, runs again.
+
+`remove-prerequisites.sh` deletes the Gateways of the GatewayClass `heartwood` and every Service of type `LoadBalancer` in `envoy-gateway-system`, and waits until each Service is gone, which the cloud provider allows only after it has deleted the load balancer.
+It then deletes the prerequisites with every object of their resource types, so the cluster's network can be removed afterwards.
+An object whose controller no longer runs, for example on a cluster whose node pools are at zero, can keep its finalizer; the script reports it after a time limit and leaves it to the removal of the cluster.
+
+`check-node-requirements.sh` checks on a ready node without taints that the kubelet limits each pod to `PIDS` processes, that the node reports support for `supplementalGroupsPolicy`, that a pod with `hostUsers: false` runs in a user namespace whose root is not the node's root, and that a pod with `supplementalGroupsPolicy: Strict` has only the groups of its security context.
+It exits with an error unless every requirement holds.
 
 ### Worker Qualification
 
@@ -1323,3 +1413,69 @@ python3 reference-platform/tools/qualify_managed_route.py run --cluster heartwoo
 The model, its prices and the limits stay installed after the run, so the cluster serves this qualification only.
 An earlier route model keeps its reference to the deleted Secret, so use one `--route-model` per cluster; a run with another route model needs a new cluster.
 Delete the cluster with `bash reference-platform/cluster/delete-cluster.sh heartwood-route`.
+
+## Cluster Tests on GKE
+
+The cluster tests take `--cluster-profile gke` for a GKE cluster of [`infrastructure/gke/`](infrastructure/gke/README.md).
+The default profile is `kind`, which the [Kubernetes Qualification workflow](../.github/workflows/kubernetes-qualification.yml) uses.
+The tests need a freshly installed platform for each stage, because they change the platform's state: a second end-to-end run on the same installation fails, for example, because the data catalog is already configured.
+The installation combines the test fixtures with the cluster's values and the [published image values](#published-image-values), and trusts the proxy headers of the GKE configuration's pod range.
+[`gke_deployment.py deploy`](infrastructure/gke/README.md#deploy) installs it with `--values reference-platform/tests/cluster/values-fixtures.yaml` and sets the pod range from the OpenTofu outputs.
+A fresh installation for a later stage replaces the release by hand after its removal:
+
+```bash
+context="$(kubectl config current-context)"
+helm --kube-context "${context}" upgrade --install heartwood-platform reference-platform/chart/heartwood-platform \
+  --namespace heartwood-platform --create-namespace \
+  --values reference-platform/tests/cluster/values-fixtures.yaml \
+  --values reference-platform/chart/heartwood-platform/values-gke.yaml \
+  --values reference-platform/chart/heartwood-platform/values-published.yaml \
+  --set-json 'control.gateways.trustedProxySources=["10.20.0.0/16"]' --wait --timeout 12m
+bash reference-platform/tests/cluster/resolve-test-hosts.sh "${context}"
+```
+
+`resolve-test-hosts.sh` is test harness only.
+It makes `<session>.sessions.heartwood.test` and `console.sessions.heartwood.test` resolve inside the cluster to the data plane Service `heartwood-sessions-gateway`, as the CoreDNS rewrite of `create-cluster.sh` does on kind: a CoreDNS in the namespace `heartwood-test-dns` answers the zone `heartwood.test`, and kube-dns forwards the zone to it.
+It refuses to replace a kube-dns configuration that holds other settings, and `--remove` undoes it.
+
+`tests/cluster/run_stage.py` runs one stage, each file in its own pytest process with a time limit, `--time-limit`, 3600 seconds by default.
+It writes a log and a JUnit report for each file and `summary.txt` to `--output`, and exits with an error when a file fails, collects no test or reaches its time limit.
+`--staging-image` names the published worker image of `sessions.stagingImages`.
+`--wrapper` names a program that runs each pytest process, for example one that supplies a fresh credential for the cluster:
+
+```bash
+cd reference-platform/services
+uv sync --locked
+worker="$(uv run python -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))["sessions"]["stagingImages"][0])' \
+  ../chart/heartwood-platform/values-published.yaml)"
+uv run python ../tests/cluster/run_stage.py platform --cluster-context "${context}" --cluster-profile gke \
+  --staging-image "${worker}" --output ../../test-results/gke/platform
+```
+
+The stages `platform`, `hosted`, `end-to-end` and `gateways` run the test files of the workflow's stages.
+`worker` runs the two hosted worker tests that the workflow's worker stage runs to observe published images; the rest of that stage, [Worker Qualification](#worker-qualification), needs a kind cluster.
+Give each stage its own `--output` directory, because the reports are named after their files and `summary.txt` is written for each run.
+`hosted-local-route` is the hosted stage's last step, which needs the local model route first:
+
+```bash
+helm --kube-context "${context}" --namespace heartwood-platform upgrade heartwood-platform \
+  ../chart/heartwood-platform --reuse-values --set-string control.modelRoute.model=local-model \
+  --set inference.requestTimeoutSeconds=120 --wait --timeout 8m
+```
+
+The GKE profile differs from the kind profile where the cluster does:
+
+- GKE's own admission refuses a Service with an external address, and its webhook for the annotation `cloud.google.com/neg` refuses a malformed value of it, before the platform's policies decide; the tests accept either refusal on GKE and only the platform's on kind, and also send a well-formed other value of that annotation, which only the platform refuses.
+- The API server adds the node's topology labels to a pod when it binds it, which the label rules of the staging and gateway pod policies refuse in an update; the platform creates, reads and deletes these pods and never updates them, so the admission tests send updates and copies of a pod with the labels the pod was created with.
+- A project data volume on a Persistent Disk has `lost+found` at its root, which the worker's read-only mount shows beside the datasets.
+- A connection to a Service without endpoints is not refused, so a request to a stopped local model runtime lasts until LiteLLM's request timeout for each of its attempts; the test bounds it by the installed timeout.
+- GPU tasks run on the nodes of the installed `gpu.nodeSelector`, the NVIDIA L4 node pool, which scales from zero; a GPU task must start within `jobs.startDeadlineSeconds`, which includes adding a node.
+
+The hosted failure cases stop the local runtime, withdraw a session's model access and interrupt model requests, so on either cluster they require an installation that serves only the synthetic fixture models.
+
+Some tests and steps run only on kind:
+
+- `test_gateway_lifetimes.py::test_the_next_launch_reconciles_an_operation_left_submitting_before_a_new_dispatch` stops the Funnel server and the job service with SIGSTOP from the kind node through `docker exec`.
+  On GKE that needs a privileged pod, a debug container on the node or a login to the node, and the tests of a deployed platform use none of these; the test is skipped there with this reason.
+- The observation of published images, which `PUBLISHED_IMAGE_RECORD` enables, reads the image manifests from the content store of each kind node through `docker exec`.
+- [Worker Qualification](#worker-qualification) builds its images and pushes them to the kind cluster's registry.

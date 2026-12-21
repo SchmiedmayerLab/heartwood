@@ -60,6 +60,42 @@ hw-gateways
 {{- .Values.keycloak.url | default (printf "https://keycloak.%s.svc.cluster.local:8443" .Release.Namespace) -}}
 {{- end }}
 
+{{- /* The address at which pods of the cluster reach Keycloak, which its certificate names. */ -}}
+{{- define "heartwood.keycloakService" -}}
+{{- printf "keycloak.%s.svc.cluster.local" .Release.Namespace -}}
+{{- end }}
+
+{{- /*
+The host of a public keycloak.url that the chart's Gateway serves, or nothing when
+keycloak.url is empty or the operator provides the Gateway. The host lies outside the
+session domain, where the wildcard listener and session routes would claim it, and is
+not the console's host.
+*/ -}}
+{{- define "heartwood.keycloakHost" -}}
+{{- if and .Values.keycloak.url .Values.control.gateways.gateway.create -}}
+{{- $host := trimPrefix "https://" .Values.keycloak.url -}}
+{{- $domain := .Values.control.gateways.sessionDomain -}}
+{{- if contains ":" $host -}}
+{{- fail "keycloak.url names a port, while the chart's Gateway serves Keycloak on port 443; leave the port out" -}}
+{{- end -}}
+{{- if or (eq $host $domain) (hasSuffix (printf ".%s" $domain) $host) -}}
+{{- fail "keycloak.url names a host inside control.gateways.sessionDomain, whose wildcard listener and session routes would claim it; choose a host outside the session domain" -}}
+{{- end -}}
+{{- if eq $host (include "heartwood.consoleHost" .) -}}
+{{- fail "keycloak.url names the console's host; Keycloak needs a host of its own" -}}
+{{- end -}}
+{{- $host -}}
+{{- end -}}
+{{- end }}
+
+{{- /* The Secret of the certificate that every listener of the chart's Gateway presents. */ -}}
+{{- define "heartwood.listenerCertificate" -}}
+{{- if eq .Values.control.gateways.gateway.certificateSecret "heartwood-sessions-tls" -}}
+{{- fail "control.gateways.gateway.certificateSecret names heartwood-sessions-tls, the Secret of the generated certificate; name a Secret of your own" -}}
+{{- end -}}
+{{- .Values.control.gateways.gateway.certificateSecret | default "heartwood-sessions-tls" -}}
+{{- end }}
+
 {{- /* Security context of a container under the restricted Pod Security Standard. */ -}}
 {{- define "heartwood.containerSecurityContext" -}}
 allowPrivilegeEscalation: false

@@ -304,3 +304,70 @@ spec:
         - name: platform-ca
           configMap:
             name: platform-ca
+{{- with include "heartwood.keycloakHost" . }}
+---
+# Keycloak's public host on the chart's Gateway. The route forwards only what a browser
+# sign-in and sign-out, the device sign-in of the command line and the discovery of the
+# clients use, in the realm heartwood: the OpenID Connect endpoints, the login forms and
+# their actions, the device verification page, the discovery document and the theme
+# files. The administration console, the admin API, the realm master, the account
+# console and client registration stay unreachable from outside the cluster.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: keycloak
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "heartwood.labels" $ | nindent 4 }}
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: {{ $.Values.control.gateways.gateway.name }}
+      namespace: {{ $.Release.Namespace }}
+      sectionName: keycloak
+  hostnames:
+    - {{ . | quote }}
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /realms/heartwood/protocol/openid-connect
+        - path:
+            type: PathPrefix
+            value: /realms/heartwood/login-actions
+        - path:
+            type: PathPrefix
+            value: /realms/heartwood/device
+        - path:
+            type: PathPrefix
+            value: /realms/heartwood/.well-known
+        - path:
+            type: PathPrefix
+            value: /resources
+      backendRefs:
+        - group: ""
+          kind: Service
+          name: keycloak
+          port: 8443
+---
+# The data plane verifies Keycloak's serving certificate against the platform CA.
+apiVersion: gateway.networking.k8s.io/v1
+kind: BackendTLSPolicy
+metadata:
+  name: keycloak
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "heartwood.labels" $ | nindent 4 }}
+spec:
+  targetRefs:
+    - group: ""
+      kind: Service
+      name: keycloak
+  validation:
+    caCertificateRefs:
+      - group: ""
+        kind: ConfigMap
+        name: platform-ca
+    hostname: {{ include "heartwood.keycloakService" $ }}
+{{- end }}

@@ -175,6 +175,51 @@ def test_manifest_binds_the_researcher_the_session_worker_and_the_planning_servi
     assert "token" not in kubeconfig["users"][0]["user"]
 
 
+def test_the_gateway_reaches_the_provider_at_its_own_address_when_one_is_set() -> None:
+    provider = "https://keycloak.heartwood-platform.svc.cluster.local:8443/realms/heartwood"
+    supervisor, sandbox = sandbox_digests(_OBJECTS.read_text(encoding="utf-8"))
+    gateway = HostedGateway(
+        HostedGatewaySettings.model_validate({**HOSTED, "provider_url": provider}),
+        issuer="https://id.example.test/realms/heartwood",
+        supervisor=supervisor,
+        sandbox=sandbox,
+        models=MODELS,
+        activity=_ACTIVITY,
+    )
+    files = gateway.files(
+        session="abc123",
+        subject="6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001",
+        client_id="hw-proj-demo",
+        namespace="hw-s-abc123",
+        launch_context=_LAUNCH,
+        session_end=_END,
+    )
+    identity = tomllib.loads(files["deployment.toml"])["identity"]
+    # The issuer stays the public one, which tokens carry and browsers are sent to.
+    assert identity["issuer"] == "https://id.example.test/realms/heartwood"
+    assert identity["provider_url"] == provider
+    assert identity["ca_file"] == "/etc/heartwood/deployment/platform-ca.crt"
+
+
+@pytest.mark.parametrize(
+    "provider_url",
+    [
+        "http://keycloak:8080/realms/heartwood",
+        "https://keycloak:8443/realms/heartwood?x=1",
+        "https://keycloak:8443/realms/heartwood#x",
+        "https://user@keycloak:8443/realms/heartwood",
+        "https://keycloak:8443/realms/heart wood",
+        "https:///realms/heartwood",
+        "",
+    ],
+)
+def test_the_provider_url_must_be_an_https_url_without_credentials_query_or_fragment(
+    provider_url: str,
+) -> None:
+    with pytest.raises(ValueError, match="provider_url"):
+        HostedGatewaySettings.model_validate({**HOSTED, "provider_url": provider_url})
+
+
 def test_a_session_keeps_its_project_identity_and_sessions_differ() -> None:
     first = tomllib.loads(_files()["deployment.toml"])["project_id"]
     assert tomllib.loads(_files()["deployment.toml"])["project_id"] == first

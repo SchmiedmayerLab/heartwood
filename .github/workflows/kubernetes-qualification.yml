@@ -89,9 +89,12 @@ jobs:
             ${{ inputs.release-lifetimes && format('release-platform-images-{0}-{1}', github.run_attempt, github.sha)
             || format('verified-platform-images-{0}', github.sha) }}
           path: test-results
+      # A record of images published from a branch other than main names that branch.
       - name: Require the published record for this commit
         if: inputs.published-images
-        run: jq --exit-status --arg commit "${GITHUB_SHA}" '.commit == $commit' test-results/published-images.json
+        run: >-
+          jq --exit-status --arg commit "${GITHUB_SHA}" '.commit == $commit and (has("source_ref") | not)'
+          test-results/published-images.json
       - name: Checkout repository
         if: ${{ !inputs.published-images }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -304,7 +307,7 @@ jobs:
         if: inputs.published-images
         run: |
           record=test-results/kubernetes-qualification/published-images.json
-          jq --exit-status --arg commit "${GITHUB_SHA}" '.commit == $commit' "${record}"
+          jq --exit-status --arg commit "${GITHUB_SHA}" '.commit == $commit and (has("source_ref") | not)' "${record}"
           ref() { jq --raw-output --arg name "$1" '.images[$name] | .repository + "@" + .digest' "${record}"; }
           {
             echo "MODEL_RUNTIME_IMAGE=$(ref runtime)"
