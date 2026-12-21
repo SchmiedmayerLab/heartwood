@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import importlib
 import json
 import signal
@@ -115,6 +116,8 @@ class FakeCloud:
         self.deployment_objects: dict[tuple[str, str], dict[str, Any]] = {}
         # The ClusterRoleBinding of the qualification identity, while it exists.
         self.qualification_binding: dict[str, Any] | None = None
+        self.registry_policy: dict[str, Any] = {"etag": "synthetic", "bindings": []}
+        self.node_identity = f"{_CLUSTER}-nodes@{_PROJECT}.iam.gserviceaccount.com"
         # Whether the API server refuses the binding's creation and deletion.
         self.qualification_binding_refused = False
         self.secret_manager = False
@@ -352,6 +355,23 @@ class FakeCloud:
             return _ok(json.dumps(self._clusters()))
         if command.startswith("logging read"):
             return _fail("denied")
+        if command == "artifacts repositories get-iam-policy":
+            assert arguments[3] == "heartwood-qualification"
+            assert _flag(arguments, "project") == _PROJECT
+            return _ok(json.dumps(self.registry_policy))
+        if command == "artifacts repositories add-iam-policy-binding":
+            assert arguments[3] == "heartwood-qualification"
+            assert _flag(arguments, "project") == _PROJECT
+            assert _flag(arguments, "member") == f"serviceAccount:{self.node_identity}"
+            assert _flag(arguments, "role") == "roles/artifactregistry.reader"
+            assert "--condition=None" in arguments
+            self.registry_policy["bindings"].append(
+                {
+                    "role": "roles/artifactregistry.reader",
+                    "members": [f"serviceAccount:{self.node_identity}"],
+                }
+            )
+            return _ok()
         if command == "secrets versions access":
             assert arguments[3] == "latest"
             assert _flag(arguments, "project") == _PROJECT
@@ -406,7 +426,10 @@ class FakeCloud:
                 "nodePools": [
                     {
                         "name": name,
-                        "config": {"machineType": "t2d-standard-8"},
+                        "config": {
+                            "machineType": "t2d-standard-8",
+                            "serviceAccount": self.node_identity,
+                        },
                         "autoscaling": {
                             "enabled": pool["enabled"],
                             "minNodeCount": pool["bounds"][0],
@@ -915,7 +938,7 @@ def test_the_release_receives_the_cluster_facts_after_the_operators_values(tmp_p
     assert gateways["trustedProxySources"] == ["10.20.0.0/16"]
     assert gateways["gateway"] == {"create": True, "className": "heartwood"}
     assert gateways["dataPlane"]["namespace"] == "envoy-gateway-system"
-    assert "console" not in generated
+    assert generated["console"] == {"envoyBackendTrafficPolicy": True}
     assert "keycloak" not in generated
 
 
@@ -1570,7 +1593,7 @@ def test_a_dns_zone_adds_records_certificate_and_public_hosts(tmp_path: Path) ->
     assert cloud.index("apply --filename") < cloud.index("upgrade --install")
     assert cloud.index("upgrade --install") < cloud.index("certificate/heartwood-public")
     generated = json.loads(cloud.values[-1])
-    assert generated["console"] == {"host": "dev.example.org"}
+    assert generated["console"] == {"host": "dev.example.org", "envoyBackendTrafficPolicy": True}
     assert generated["keycloak"] == {"url": "https://id.dev.example.org"}
     gateways = generated["control"]["gateways"]
     assert gateways["sessionDomain"] == "sessions.dev.example.org"
@@ -1847,6 +1870,22 @@ def test_the_chart_renders_with_the_generated_cluster_values(tmp_path: Path) -> 
     assert gateway["spec"]["gatewayClassName"] == "heartwood"
     assert gateway["metadata"]["name"] == gke_deployment.GATEWAY
     assert "10.20.0.0/16" in output
+    (policy,) = [
+        item
+        for item in objects
+        if item["kind"] == "BackendTrafficPolicy"
+        and item["metadata"]["name"] == "heartwood-console"
+    ]
+    assert policy["spec"] == {
+        "targetRefs": [
+            {
+                "group": "gateway.networking.k8s.io",
+                "kind": "HTTPRoute",
+                "name": "heartwood-console",
+            }
+        ],
+        "timeout": {"http": {"connectionIdleTimeout": "3s"}},
+    }
 
 
 @pytest.mark.usefixtures("tls_store")
@@ -3399,6 +3438,31 @@ def test_a_rollout_refuses_a_cluster_whose_prerequisites_differ(tmp_path: Path) 
     assert cloud.config_maps[_MARKER]["data"]["fingerprint"] == "sha256:" + "0" * 64
 
 
+def test_a_rollout_requires_an_operator_install_to_enable_the_console_policy(
+    tmp_path: Path,
+) -> None:
+    cloud = _installed(tmp_path)
+    cloud.release_values["console"].pop("envoyBackendTrafficPolicy", None)
+    # Recreate the fingerprint of an installation before the console's policy.
+    previous = hashlib.sha256(b"public-tls-store-v1\0")
+    for path in [
+        gke_deployment.CLUSTER_SCRIPTS / "prerequisites.sh",
+        gke_deployment.CLUSTER_SCRIPTS / "install-prerequisites.sh",
+        gke_deployment.CHART / "values-gke.yaml",
+        *sorted(gke_deployment.INFRASTRUCTURE.glob("*.tf")),
+    ]:
+        previous.update(str(path.relative_to(gke_deployment.ROOT)).encode() + b"\0")
+        previous.update(path.read_bytes() + b"\0")
+    fingerprint = f"sha256:{previous.hexdigest()}"
+    assert fingerprint != gke_deployment.cluster_fingerprint()
+    cloud.config_maps[_MARKER]["data"]["fingerprint"] = fingerprint
+    deployment, _ = _roll_out(cloud)
+    with pytest.raises(gke_deployment.RolloutRefusedError, match="run deploy with this commit"):
+        deployment.rollout()
+    assert _helm_steps_in_cluster(cloud) == []
+    assert cloud.config_maps[_MARKER]["data"]["fingerprint"] == fingerprint
+
+
 def test_a_rollout_refuses_a_cluster_without_the_record_of_a_deployment(tmp_path: Path) -> None:
     cloud = _installed(tmp_path)
     del cloud.config_maps[_MARKER]
@@ -3858,3 +3922,80 @@ def test_a_declined_deploy_leaves_an_endpoint_that_is_off_unchanged(tmp_path: Pa
     assert not cloud.dns_access
     assert not [call for call in cloud.calls if "--enable-dns-access" in call]
     assert not [call for call in cloud.calls if "get-credentials" in call]
+
+
+def test_qualification_grants_registry_access_before_cluster_admin(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    _run(cloud, tmp_path, "deploy", "--qualification")
+    assert cloud.registry_policy["bindings"] == [
+        {
+            "role": "roles/artifactregistry.reader",
+            "members": [f"serviceAccount:{cloud.node_identity}"],
+        }
+    ]
+    assert cloud.index("artifacts repositories add-iam-policy-binding") < cloud.index(
+        "apply-heartwood-qualification.json"
+    )
+    cloud.calls.clear()
+    _run(cloud, tmp_path, "deploy", "--qualification")
+    assert not any(
+        "artifacts repositories add-iam-policy-binding" in line for line in cloud.commands("gcloud")
+    )
+
+
+def test_qualification_refuses_unexpected_node_identity(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    cloud.node_identity = "unrelated@example.test"
+    with pytest.raises(gke_project.SetupError, match="node identities"):
+        _run(cloud, tmp_path, "deploy", "--qualification")
+    assert cloud.qualification_binding is None
+    assert cloud.registry_policy["bindings"] == []
+
+
+def test_qualification_registry_policy_denial_prevents_cluster_admin(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    cloud.failures["artifacts repositories get-iam-policy"] = _fail("permission denied")
+    with pytest.raises(gke_project.SetupError):
+        _run(cloud, tmp_path, "deploy", "--qualification")
+    assert cloud.qualification_binding is None
+    assert not any(
+        "artifacts repositories add-iam-policy-binding" in line for line in cloud.commands("gcloud")
+    )
+
+
+def test_qualification_registry_grant_preserves_existing_conditional_policy(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    member = f"serviceAccount:{cloud.node_identity}"
+    conditional = {
+        "role": "roles/artifactregistry.reader",
+        "members": [member],
+        "condition": {"expression": "request.time < timestamp('2030-01-01T00:00:00Z')"},
+    }
+    cloud.registry_policy["bindings"] = [conditional]
+    _run(cloud, tmp_path, "deploy", "--qualification")
+    assert cloud.registry_policy["bindings"] == [
+        conditional,
+        {"role": "roles/artifactregistry.reader", "members": [member]},
+    ]
+
+
+@pytest.mark.parametrize("infrastructure_change", [False, True])
+def test_qualification_refuses_replacement_before_refreshing_owned_cluster_state(
+    tmp_path: Path,
+    infrastructure_change: bool,
+) -> None:
+    cloud = FakeCloud()
+    _run(cloud, tmp_path, "deploy")
+    replaced = cloud._clusters()
+    replaced[0]["masterAuth"]["clusterCaCertificate"] = "replacement"
+    cloud._clusters = lambda: replaced  # type: ignore[method-assign]
+    cloud.dns_access = not infrastructure_change
+    cloud.calls.clear()
+    with pytest.raises(gke_project.SetupError, match="retained qualification cluster"):
+        _run(cloud, tmp_path, "deploy", "--qualification")
+    assert not any(" apply " in command for command in cloud.commands("tofu"))
+    assert not any("clusters update" in command for command in cloud.commands("gcloud"))
+    assert not cloud.commands("kubectl")
+    assert cloud.dns_access is not infrastructure_change
+    assert cloud.registry_policy["bindings"] == []
+    assert cloud.qualification_binding is None

@@ -740,6 +740,28 @@ def test_request_posts_use_the_existing_csrf_and_forwarding_path(
     assert claims["sub"] == _ALICE
 
 
+def test_redemption_uses_the_console_session_and_keeps_the_code_out_of_logs(
+    console: Console, caplog: pytest.LogCaptureFixture
+) -> None:
+    console.sign_in()
+    body = {"code": "synthetic-invitation-code"}
+    path = "/api/invitations/redemption"
+    assert console.change(path, body).status_code == 403
+    assert console.control.calls == []
+
+    receipt = {"project": "demo", "role": "researcher", "sequence": 9}
+    console.control.answers.append(httpx.Response(200, json=receipt))
+    with caplog.at_level(logging.INFO):
+        response = console.change(path, body, **{"x-heartwood-csrf": console.csrf()})
+    assert response.status_code == 200
+    assert response.json() == receipt
+    assert response.headers["cache-control"] == "no-store"
+    ((method, path, claims, sent),) = console.control.calls
+    assert (method, path, json.loads(sent)) == ("POST", "/v1/invitations/redemption", body)
+    assert (claims["azp"], claims["sub"]) == (_CLIENT, _ALICE)
+    assert body["code"] not in caplog.text
+
+
 def test_a_decisions_reported_invitation_reaches_the_command_line_unchanged(
     console: Console,
 ) -> None:

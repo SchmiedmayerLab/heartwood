@@ -800,6 +800,7 @@ The chart runs the platform console from the platform services image, on the hos
 `console.host` has no default, and the chart does not render without it.
 Its HTTPRoute attaches to the Gateway's listener `console.listener`; when the chart creates the Gateway, it adds that listener for the host, with the certificate of the session hosts' listener.
 The route allows a request 90 seconds, longer than the 60 seconds that the console waits for the control service, because a session launch or deletion takes longer than the data plane's default timeout.
+The kind and managed GKE installations enable `console.envoyBackendTrafficPolicy`, which retires idle Envoy upstream connections after three seconds, before the console's five-second keep-alive interval expires.
 The data plane verifies the console's serving certificate against the platform CA, as for the session gateways.
 The console is one replica and keeps its sessions in memory, so a restart signs everyone out.
 Its ServiceAccount has no role and no token, and the pod mounts only the client secret of `heartwood-console` and its serving certificate: the console holds no Kubernetes, identity-administration or inference credential.
@@ -825,6 +826,7 @@ The console API forwards these requests to the control service with a token that
 | Console request | Control service request |
 |---|---|
 | `GET /api/projects` | `GET /v1/projects` |
+| `POST /api/invitations/redemption` | `POST /v1/invitations/redemption` |
 | `GET /api/administration` | `GET /v1/administration` |
 | `POST /api/operations` | `POST /v1/operations` |
 | `POST /api/operations/proposals` | `POST /v1/operations/proposals` |
@@ -1517,7 +1519,7 @@ python3 reference-platform/tools/prepare_funnel.py "${TMPDIR:-/tmp}/funnel-conte
 The [Reference Platform workflow](../.github/workflows/reference-platform.yml) runs the cloud boundary check, the offline OpenTofu checks, the platform service checks, the chart template tests, the OpenShell render comparison, and the Funnel build with the tests of its patched packages.
 The OpenTofu checks include `tofu test`, which plans the GKE configuration against a mock provider and checks its network policy enforcement, Workload Identity, node metadata, node service account role, GPU node pool taint, Gateway address, DNS records, DNS-01 identity and the absence of service account keys.
 The workflow also renders the chart with `values-gke.yaml`, stand-in Gateway and console values and a project with the GPU entitlement, and validates the objects with kubeconform in strict mode against the JSON schemas of the Kubernetes 1.36 API, the control plane version of the GKE configuration.
-Those schemas have no Gateway API kinds, so kubeconform skips the console's HTTPRoute and BackendTLSPolicy, and the chart tests check their shape.
+Those schemas omit the Gateway API and Envoy extension kinds, so kubeconform skips the routes and policies, which the chart tests check.
 To run the same checks locally, with Helm and OpenSSL installed:
 
 ```bash

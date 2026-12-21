@@ -423,6 +423,11 @@ def create_app(
             Route("/api/session", session_state),
             Route("/api/sign-out", sign_out, methods=["POST"]),
             Route("/api/projects", api("GET", lambda _: "/v1/projects")),
+            Route(
+                "/api/invitations/redemption",
+                api("POST", lambda _: "/v1/invitations/redemption"),
+                methods=["POST"],
+            ),
             Route("/api/requests", api("GET", requests_path)),
             Route("/api/requests", api("POST", lambda _: "/v1/requests"), methods=["POST"]),
             Route(

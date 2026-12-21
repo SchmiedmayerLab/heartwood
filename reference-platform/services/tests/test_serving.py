@@ -179,6 +179,7 @@ def test_the_server_serves_tls_1_2_or_later_only_and_reloads_its_certificate(
     port = _free_port()
     config, reloader = _configure(_answer, settings, host="127.0.0.1", port=port)
     assert config.ssl is not None
+    assert config.timeout_keep_alive == 5
     # The context that the server uses refuses protocol versions before TLS 1.2.
     assert config.ssl.minimum_version == ssl.TLSVersion.TLSv1_2
     server = uvicorn.Server(config)

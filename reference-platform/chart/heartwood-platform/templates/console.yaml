@@ -180,6 +180,26 @@ spec:
       # timeout; the console waits up to 60 seconds for the control service.
       timeouts:
         request: 90s
+{{- if .Values.console.envoyBackendTrafficPolicy }}
+---
+# Close idle upstream connections before the console's five-second keep-alive
+# expires, so Envoy cannot reuse a connection as the console closes it.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: heartwood-console
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "heartwood.labels" . | nindent 4 }}
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: heartwood-console
+  timeout:
+    http:
+      connectionIdleTimeout: 3s
+{{- end }}
 ---
 # The data plane verifies the console's serving certificate against the platform CA.
 apiVersion: gateway.networking.k8s.io/v1

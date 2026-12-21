@@ -242,7 +242,8 @@ Keycloak imports the chart's `keycloak.verifyEmail` setting into the realm at fi
 The control service checks the verified email claim in the token independently of the realm setting.
 Owners and administrators list and revoke open invitations.
 An issuer who still has owner or administrator access can rotate the code of an open invitation in place.
-A person signs in at the console client and redeems the code with a token whose verified email matches the named address; with an institution's identity provider, the verified address is the one that the provider released at the sign-in.
+A person signs in and enters the code under **Redeem an Invitation** in the console's **Projects** section.
+The console sends the code to the control service with a token whose verified email matches the named address; with an institution's identity provider, the verified address is the one that the provider released at the sign-in.
 The token's subject becomes a member in the same registry transaction.
 Invitations expire, and failed redemptions are limited per subject.
 

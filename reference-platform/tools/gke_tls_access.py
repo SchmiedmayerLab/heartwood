@@ -4,14 +4,30 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""Check the renewal workload's direct IAM grants before deploying on GKE."""
+"""Check or prepare the renewal workload's direct IAM grant for a GKE environment."""
 
 from __future__ import annotations
 
+import argparse
+import copy
+import json
 import re
+import sys
+from collections.abc import Callable
 from typing import Any
 
-from gke_project import QUALIFICATION, QUALIFICATION_ROLE, Api, ApiError, SetupError
+from gke_project import (
+    QUALIFICATION,
+    QUALIFICATION_ROLE,
+    Api,
+    ApiError,
+    Gcloud,
+    SetupError,
+    ask,
+    google_api,
+    project_id,
+    run_command,
+)
 
 _NAMESPACE = "heartwood-platform"
 _SECRET = "heartwood-public-tls"
@@ -87,6 +103,12 @@ def _roles(
             or not members
         ):
             raise SetupError(_INVALID)
+        if "condition" in binding and (
+            not isinstance(binding["condition"], dict)
+            or not isinstance(binding["condition"].get("expression"), str)
+            or not binding["condition"]["expression"].strip()
+        ):
+            raise SetupError(_INVALID)
         for member in members:
             if not isinstance(member, str) or not member or member.strip() != member:
                 raise SetupError(_INVALID)
@@ -101,8 +123,10 @@ def _roles(
     return roles
 
 
-def check_access(project: str, api: Api, *, trusted: bool) -> None:
-    """Require the secret-scoped certificate role for trusted service and no grant for fixtures."""
+def _workload_policy(
+    project: str, api: Api, *, allow_missing: bool
+) -> tuple[str, str, dict[str, Any], list[str]]:
+    """Read and validate the direct project and secret policies."""
     resource = f"https://cloudresourcemanager.googleapis.com/v1/projects/{project}"
     description = _read(api, resource, "resourcemanager.projects.get")
     number = description.get("projectNumber")
@@ -128,12 +152,143 @@ def check_access(project: str, api: Api, *, trusted: bool) -> None:
         api,
         f"{secret}:getIamPolicy?options.requestedPolicyVersion=3",
         "secretmanager.secrets.getIamPolicy",
-        allow_missing=not trusted,
+        allow_missing=allow_missing,
     )
     roles = _roles(policy, project, pool)
+    return secret, f"principal://{pool}/{_SUBJECT}", policy, roles
+
+
+def check_access(project: str, api: Api, *, trusted: bool) -> None:
+    """Require the secret-scoped certificate role for trusted service and no grant for fixtures."""
+    _, _, _, roles = _workload_policy(project, api, allow_missing=not trusted)
     if trusted and roles != [f"projects/{project}/roles/heartwoodCertificate"]:
         raise SetupError(
             "Grant the public TLS workload only heartwoodCertificate on heartwood-public-tls."
         )
     if not trusted and roles:
         raise SetupError("Revoke the public TLS workload grant before deploying fixtures.")
+
+
+def prepare_access(
+    project: str,
+    api: Api,
+    empty_project: Callable[[], bool],
+    confirm: Callable[[str], bool],
+    *,
+    trusted: bool,
+    out: Callable[[str], None] = print,
+) -> None:
+    """Prepare the exact workload binding only between owned cluster installations.
+
+    The existing cluster must have been removed through the deployment's reviewed procedure.
+    Check inherited access and retained certificate identity separately before approving changes.
+    """
+    if not empty_project():
+        raise SetupError("Remove the previous installation and verify the empty project first.")
+    secret, principal, policy, roles = _workload_policy(project, api, allow_missing=False)
+    role = f"projects/{project}/roles/heartwoodCertificate"
+    if roles not in ([], [role]):
+        raise SetupError("Unexpected direct public TLS grant; review the existing policy.")
+    if bool(roles) == trusted:
+        out("The public TLS workload grant is already configured for the selected mode.")
+        return
+    if not isinstance(policy.get("etag"), str) or not policy["etag"]:
+        raise SetupError("Cannot verify the certificate policy etag.")
+    updated = copy.deepcopy(policy)
+    bindings = updated.setdefault("bindings", [])
+    # A change is limited to one exact principal in one unconditional role binding.
+    matching = [
+        binding for binding in bindings if binding["role"] == role and "condition" not in binding
+    ]
+    if len(matching) > 1:
+        raise SetupError("The certificate policy has ambiguous role bindings.")
+    if trusted:
+        if matching:
+            matching[0]["members"].append(principal)
+        else:
+            bindings.append({"role": role, "members": [principal]})
+    else:
+        if not matching or principal not in matching[0]["members"]:
+            raise SetupError("The certificate policy differs from its verified grant.")
+        binding = matching[0]
+        binding["members"].remove(principal)
+        if not binding["members"]:
+            bindings.remove(binding)
+    action = "Grant" if trusted else "Revoke"
+    out(f"{action} {role} for {principal} on {_SECRET} in {project}.")
+    if not confirm("Apply this certificate policy change? [y/N] "):
+        out("Stopped; nothing changed.")
+        return
+    current = _workload_policy(project, api, allow_missing=False)
+    if current[:2] != (secret, principal) or current[2] != policy:
+        raise SetupError("The certificate policy changed before the approved update.")
+    if not empty_project():
+        raise SetupError("The cluster inventory changed before the policy update.")
+    try:
+        api("POST", f"{secret}:setIamPolicy", {"policy": updated})
+    except Exception:
+        raise SetupError("Certificate policy update failed; verify the current policy.") from None
+    verified = _workload_policy(project, api, allow_missing=False)
+
+    def bindings_key(document: dict[str, Any]) -> list[str]:
+        return sorted(
+            json.dumps({**binding, "members": sorted(binding["members"])}, sort_keys=True)
+            for binding in document.get("bindings", [])
+        )
+
+    if (
+        verified[:2] != (secret, principal)
+        or verified[3] != ([role] if trusted else [])
+        or bindings_key(verified[2]) != bindings_key(updated)
+    ):
+        raise SetupError(
+            "The certificate policy after the change differs from the approved policy."
+        )
+    out("The direct public TLS workload grant is confirmed.")
+
+
+def project_empty(project: str, api: Api) -> bool:
+    """Require a complete cluster inventory across all locations."""
+    result = _read(
+        api,
+        f"https://container.googleapis.com/v1/projects/{project}/locations/-/clusters",
+        "container.clusters.list",
+    )
+    clusters = result.get("clusters", [])
+    missing = result.get("missingZones", [])
+    if (
+        result.keys() - {"clusters", "missingZones"}
+        or not isinstance(clusters, list)
+        or (not isinstance(missing, list) or missing)
+    ):
+        raise SetupError("Cannot verify complete project cluster inventory.")
+    return not clusters
+
+
+def main() -> int:
+    """Prepare workload access as the operator between installations."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--project", required=True, type=project_id)
+    parser.add_argument("--mode", required=True, choices=("trusted", "fixtures"))
+    parser.add_argument("--yes", action="store_true", help="confirm the shown policy change")
+    options = parser.parse_args()
+    api = google_api(options.project, Gcloud(run_command))
+    try:
+        prepare_access(
+            options.project,
+            api,
+            lambda: project_empty(options.project, api),
+            lambda prompt: options.yes or (ask(prompt) or "").strip().lower() == "y",
+            trusted=options.mode == "trusted",
+        )
+    except (SetupError, OSError):
+        print(
+            "Certificate access could not be prepared; verify the project and policy.",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

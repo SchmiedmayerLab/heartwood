@@ -13,6 +13,7 @@ import hashlib
 import importlib
 import io
 import json
+import os
 import sys
 import urllib.error
 from collections.abc import Callable
@@ -100,6 +101,9 @@ class FakeProject:
         self.key_delete_fails = False
         self.overrides: dict[str, Any] = {}
         self.zones: dict[str, dict[str, Any]] = {"heartwood": {"etag": "BwZ1", "bindings": []}}
+        self.zone_metadata: dict[str, dict[str, Any]] = {}
+        self.secret_metadata: dict[str, dict[str, Any]] = {}
+        self.metadata_denied = False
         self.zone_conflicts = 0
         self.requests: list[tuple[str, str, dict[str, Any] | None]] = []
         # Deployments and the qualification from GitHub: the pool, its providers and the
@@ -187,6 +191,9 @@ class FakeProject:
                 self._json(self.function) if self.function else self._fail("NOT_FOUND")
             ),
             "functions deploy heartwood-spend-limit": self._deploy,
+            "secrets create": self._create_secret,
+            "dns managed-zones create": self._create_zone,
+            "dns managed-zones describe": lambda a: self._json(self.zone_metadata[a[3]]),
             "dns managed-zones get-iam-policy": lambda a: (
                 self._json(self.zones[a[3]]) if a[3] in self.zones else self._fail("NOT_FOUND")
             ),
@@ -255,7 +262,7 @@ class FakeProject:
 
     def _bind_registry(self, arguments: list[str]) -> Any:  # noqa: ANN401
         self._registry(arguments)
-        assert not any(item.startswith("--condition") for item in arguments)
+        assert "--condition=None" in arguments
         member, role = _flag(arguments, "member"), _flag(arguments, "role")
         self.registry_policy["bindings"].append({"role": role, "members": [member]})
         self._write("registry binding", member, role)
@@ -297,12 +304,45 @@ class FakeProject:
         self._write(verb, self.providers[name]["attributeCondition"])
         return self._ok()
 
+    def _create_secret(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        name = arguments[2]
+        assert name not in self.secret_metadata
+        assert arguments[3:] == [f"--project={_PROJECT}", "--replication-policy=automatic"]
+        self.secret_metadata[name] = {
+            "name": f"projects/{_NUMBER}/secrets/{name}",
+            "replication": {"automatic": {}},
+        }
+        self._write("empty secret", name)
+        return self._ok()
+
+    def _create_zone(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        name = arguments[3]
+        assert name not in self.zones
+        self.zones[name] = {"etag": "BwZ1", "bindings": []}
+        self.zone_metadata[name] = {
+            "name": name,
+            "visibility": "public",
+            "dnsName": _flag(arguments, "dns-name"),
+            "nameServers": ["ns-cloud.example.test."],
+        }
+        self._write("create zone", name)
+        return self._ok()
+
     def _set_role(self, arguments: list[str]) -> Any:  # noqa: ANN401
         name = arguments[3]
-        assert name in {"heartwoodDeploymentFunction", "heartwoodQualification"}
+        assert name in {
+            "heartwoodDeploymentFunction",
+            "heartwoodQualification",
+            gke_project.REGISTRY_POLICY_ROLE,
+            *gke_project.TLS_ROLES,
+        }
         assert arguments[2] == ("create" if name not in self.roles else "update")
         assert f"--project={_PROJECT}" in arguments
-        self.roles[name] = {"includedPermissions": _flag(arguments, "permissions").split(",")}
+        self.roles[name] = {
+            "name": f"projects/{_PROJECT}/roles/{name}",
+            "stage": "GA",
+            "includedPermissions": _flag(arguments, "permissions").split(","),
+        }
         self._write(f"{arguments[2]} role", *self.roles[name]["includedPermissions"])
         return self._ok()
 
@@ -392,10 +432,14 @@ class FakeProject:
 
     def _unbind_project(self, arguments: list[str]) -> Any:  # noqa: ANN401
         assert self.policy is not None
-        assert "--all" in arguments
+        assert "--condition=None" in arguments
         member, role = _flag(arguments, "member"), _flag(arguments, "role")
         for binding in self.policy["bindings"]:
-            if binding["role"] == role and member in binding["members"]:
+            if (
+                binding["role"] == role
+                and member in binding["members"]
+                and not binding.get("condition")
+            ):
                 binding["members"].remove(member)
         self._write("project removal", member, role)
         return self._ok()
@@ -500,6 +544,34 @@ class FakeProject:
 
     def api(self, method: str, url: str, body: dict[str, Any] | None) -> Any:  # noqa: ANN401
         self.requests.append((method, url, body))
+        if (
+            url
+            == f"https://artifactregistry.googleapis.com/v1/projects/{_PROJECT}/locations/us-central1/repositories/heartwood-qualification"
+        ):
+            assert method == "GET"
+            if self.registry is None:
+                raise gke_project.ApiError("repository missing", 404)
+            return self.registry
+        for prefix, records in (
+            (
+                f"https://secretmanager.googleapis.com/v1/projects/{_PROJECT}/secrets/",
+                self.secret_metadata,
+            ),
+            (f"https://iam.googleapis.com/v1/projects/{_PROJECT}/roles/", self.roles),
+            (
+                f"https://dns.googleapis.com/dns/v1/projects/{_PROJECT}/managedZones/",
+                self.zone_metadata,
+            ),
+        ):
+            if url.startswith(prefix):
+                assert method == "GET"
+                assert body is None
+                if self.metadata_denied:
+                    raise gke_project.ApiError("metadata denied", 403)
+                name = url.removeprefix(prefix)
+                if name not in records:
+                    raise gke_project.ApiError("metadata missing", 404)
+                return records[name]
         if url.startswith("https://monitoring.googleapis.com/"):
             if self.channel_fails:
                 raise gke_project.ApiError("GET notificationChannels answered 403", 403)
@@ -1689,9 +1761,11 @@ def test_the_operator_manages_backups_only_for_a_deployment_with_backups() -> No
     assert _setup(project, backup=True, budget=None) == 0
     assert project.writes == []
 
-    # A setup without the option removes the management role and keeps the listing.
+    # Omitting both flags preserves the role. Explicit removal keeps listing.
     lines: list[str] = []
     assert _setup(project, lines, budget=None) == 0
+    assert project.writes == []
+    assert _setup(project, lines, budget=None, backup=False) == 0
     assert project.writes == [("project removal", _OPERATOR, "roles/gkebackup.admin")]
     assert any("which only a deployment with backups needs" in line for line in lines)
     held = gke_project._roles_of(project.policy or {}, _OPERATOR)
@@ -1952,7 +2026,9 @@ def test_a_deployment_setup_creates_the_trust_the_identities_and_the_function() 
         "oidc": {"issuerUri": "https://token.actions.githubusercontent.com"},
     }
     assert project.role == {
-        "includedPermissions": ["container.clusters.connect", "container.clusters.get"]
+        "name": f"projects/{_PROJECT}/roles/heartwoodDeploymentFunction",
+        "stage": "GA",
+        "includedPermissions": ["container.clusters.connect", "container.clusters.get"],
     }
     for name in (
         "heartwood-deployment",
@@ -2293,8 +2369,15 @@ def test_a_qualification_setup_creates_the_trust_the_identity_and_the_registry()
     }
     assert project.roles == {
         "heartwoodQualification": {
-            "includedPermissions": ["container.clusters.connect", "container.clusters.get"]
-        }
+            "name": f"projects/{_PROJECT}/roles/heartwoodQualification",
+            "stage": "GA",
+            "includedPermissions": ["container.clusters.connect", "container.clusters.get"],
+        },
+        gke_project.REGISTRY_POLICY_ROLE: {
+            "name": f"projects/{_PROJECT}/roles/{gke_project.REGISTRY_POLICY_ROLE}",
+            "stage": "GA",
+            "includedPermissions": list(gke_project.REGISTRY_POLICY_PERMISSIONS),
+        },
     }
     assert _QUALIFICATION_EMAIL in project.accounts
     # The identity holds the custom role on the project and writes to the repository only.
@@ -2309,12 +2392,11 @@ def test_a_qualification_setup_creates_the_trust_the_identity_and_the_registry()
         "",
     ) in project.writes
     assert ("registry binding", _QUALIFICATION, "roles/artifactregistry.writer") in project.writes
-    # The nodes read this repository alone and hold no project role for it.
-    assert (
-        "registry binding",
-        _NODES,
-        "roles/artifactregistry.reader",
-    ) in project.writes
+    manager = f"projects/{_PROJECT}/roles/{gke_project.REGISTRY_POLICY_ROLE}"
+    assert ("registry binding", _OPERATOR, manager) in project.writes
+    assert manager not in _granted(project, _OPERATOR)
+    # Setup does not assume a node identity from its name; deployment verifies and binds it.
+    assert not any(entry[:2] == ("registry binding", _NODES) for entry in project.writes)
     assert _granted(project, _NODES) == set()
     assert project.registry == {
         "format": "DOCKER",
@@ -2389,7 +2471,11 @@ def test_deployments_and_the_qualification_share_the_pool_with_a_provider_each()
         "heartwood": _CONDITION,
         "heartwood-qualification": _QUALIFICATION_CONDITION,
     }
-    assert set(project.roles) == {"heartwoodDeploymentFunction", "heartwoodQualification"}
+    assert set(project.roles) == {
+        "heartwoodDeploymentFunction",
+        "heartwoodQualification",
+        gke_project.REGISTRY_POLICY_ROLE,
+    }
     assert lines[-2:] == [
         "The deployment function for the environment dev is deployed.",
         "The environment gke-qualification can sign in to the project.",
@@ -2410,24 +2496,20 @@ def test_a_registry_that_only_reports_its_cleanup_is_set_to_delete() -> None:
     assert [entry[0] for entry in project.writes] == ["cleanup"]
 
 
-def test_a_qualification_setup_before_the_cluster_exists_fails_until_the_nodes_can_read() -> None:
+def test_qualification_setup_before_cluster_delegates_future_node_access() -> None:
     project = FakeProject(roles=("roles/owner",))
     project.accounts.clear()
     lines: list[str] = []
-    assert _setup(project, lines, qualification=True, budget=None) == 1
-    assert "grant no role to the nodes" in "\n".join(lines)
+    assert _setup(project, lines, qualification=True, budget=None) == 0
+    assert "repository read access during an operator qualification deployment" in "\n".join(lines)
     assert any(line.startswith("  QUALIFICATION_REGISTRY") for line in lines)
-    assert lines[-1] == (
-        "The environment gke-qualification can sign in to the project, but the cluster's "
-        "nodes can NOT pull from heartwood-qualification: "
-        f"heartwood-reference-nodes{_SUFFIX} does not exist; deploy the cluster and run the "
-        "command again."
-    )
-    # Once the cluster is deployed, a second run grants the nodes their read access.
-    project.accounts.add(f"heartwood-reference-nodes{_SUFFIX}")
+    assert lines[-1] == "The environment gke-qualification can sign in to the project."
+    manager = f"projects/{_PROJECT}/roles/{gke_project.REGISTRY_POLICY_ROLE}"
+    assert ("registry binding", _OPERATOR, manager) in project.writes
+    assert not any(entry[:2] == ("registry binding", _NODES) for entry in project.writes)
     project.writes.clear()
     assert _setup(project, qualification=True, budget=None) == 0
-    assert project.writes == [("registry binding", _NODES, "roles/artifactregistry.reader")]
+    assert project.writes == []
 
 
 def test_a_cleanup_policy_of_another_age_is_set_again() -> None:
@@ -2556,14 +2638,18 @@ def test_the_first_registry_binding_waits_after_the_cleanup_policy_changed() -> 
     assert ("registry binding", _QUALIFICATION, "roles/artifactregistry.writer") in project.writes
 
 
-def test_the_nodes_binding_waits_after_the_identity_binding_on_the_registry() -> None:
+def test_the_operator_registry_policy_binding_waits_after_the_identity_binding() -> None:
     project = _qualified_project()
     project.registry_policy["bindings"] = []
-    _refuse_once(project, "_bind_registry", lambda arguments: f"--member={_NODES}" in arguments)
+    _refuse_once(project, "_bind_registry", lambda arguments: f"--member={_OPERATOR}" in arguments)
     lines: list[str] = []
     assert _setup(project, lines, qualification=True, budget=None) == 0
     _waited_once(project, lines, "gcloud artifacts repositories")
-    assert ("registry binding", _NODES, "roles/artifactregistry.reader") in project.writes
+    assert (
+        "registry binding",
+        _OPERATOR,
+        f"projects/{_PROJECT}/roles/{gke_project.REGISTRY_POLICY_ROLE}",
+    ) in project.writes
 
 
 def test_the_provider_of_a_new_pool_waits_until_the_pool_is_found() -> None:
@@ -2601,3 +2687,373 @@ def test_the_grant_of_a_new_qualification_role_waits_until_the_role_is_found() -
     assert _setup(project, lines, qualification=True, budget=None) == 0
     _waited_once(project, lines, "gcloud projects add-iam-policy-binding")
     assert role in _granted(project, _QUALIFICATION)
+
+
+def test_setup_creates_persistent_empty_tls_and_provider_secret_containers_once() -> None:
+    project = FakeProject()
+    lines: list[str] = []
+    options: dict[str, Any] = {
+        "dns_zone": "public-zone",
+        "dns_zone_domain": "dev.example.test",
+        "dns_name": "dev.example.test",
+        "public_tls": True,
+        "provider_client_secret": "institution-provider-client",
+        "budget": None,
+    }
+    assert _setup(project, lines, **options) == 0
+    assert set(project.secret_metadata) == {"heartwood-public-tls", "institution-provider-client"}
+    assert set(project.roles) == {"heartwoodCertificate", "heartwoodCertificatePolicyManager"}
+    assert all("/versions/" not in url for _, url, _ in project.requests)
+    assert ("create zone", "public-zone") in project.writes
+    assert any("ns-cloud.example.test." in line for line in lines)
+
+    def scope(name: str, versions: bool) -> str:
+        resource = f"projects/{_NUMBER}/secrets/{name}"
+        secret = (
+            "resource.type == 'secretmanager.googleapis.com/Secret' && "
+            + f"resource.name == '{resource}'"
+        )
+        version = (
+            "resource.type == 'secretmanager.googleapis.com/SecretVersion' && "
+            + f"resource.name.startsWith('{resource}/versions/')"
+        )
+        return f"({secret}) || ({version})" if versions else secret
+
+    secret_roles = {
+        f"projects/{_PROJECT}/roles/heartwoodCertificate": scope("heartwood-public-tls", True),
+        f"projects/{_PROJECT}/roles/heartwoodCertificatePolicyManager": scope(
+            "heartwood-public-tls", False
+        ),
+        "roles/secretmanager.secretAccessor": scope("institution-provider-client", True),
+    }
+    grants = [
+        (entry[1], entry[2], entry[3])
+        for entry in project.writes
+        if entry[0] == "project binding" and entry[2] in secret_roles
+    ]
+    assert sorted(grants) == sorted(
+        (_OPERATOR, role, condition) for role, condition in secret_roles.items()
+    )
+    assert set(project.roles["heartwoodCertificate"]["includedPermissions"]) == set(
+        gke_project.TLS_ROLES["heartwoodCertificate"][1]
+    )
+    assert set(project.roles["heartwoodCertificatePolicyManager"]["includedPermissions"]) == {
+        "secretmanager.secrets.getIamPolicy",
+        "secretmanager.secrets.setIamPolicy",
+    }
+    assert not any(
+        "subject/ns/" in member
+        for binding in (project.policy or {}).get("bindings", [])
+        for member in binding["members"]
+    )
+    assert sum(entry[0] == "empty secret" for entry in project.writes) == 2
+    project.writes.clear()
+    assert _setup(project, **options) == 0
+    assert project.writes == []
+
+
+def test_setup_refuses_to_treat_denied_tls_metadata_as_missing() -> None:
+    project = FakeProject()
+    project.enabled.add("secretmanager.googleapis.com")
+    project.metadata_denied = True
+    lines: list[str] = []
+    assert _setup(project, lines, dns_zone="heartwood", public_tls=True, budget=None) == 1
+    assert project.writes == []
+    assert any("Cannot verify Secret Manager secret heartwood-public-tls" in line for line in lines)
+
+
+def test_setup_refuses_a_conflicting_existing_tls_role() -> None:
+    project = FakeProject()
+    project.enabled.add("iam.googleapis.com")
+    project.roles["heartwoodCertificate"] = {
+        "name": f"projects/{_PROJECT}/roles/heartwoodCertificate",
+        "stage": "GA",
+        "includedPermissions": ["secretmanager.secrets.delete"],
+    }
+    assert _setup(project, dns_zone="heartwood", public_tls=True, budget=None) == 1
+    assert project.writes == []
+
+
+def test_setup_does_not_replace_an_existing_nonexpiring_secret() -> None:
+    project = FakeProject()
+    project.enabled.add("secretmanager.googleapis.com")
+    name = "heartwood-public-tls"
+    existing = {
+        "name": f"projects/{_NUMBER}/secrets/{name}",
+        "versionAliases": {"current": "7"},
+        "replication": {"automatic": {}},
+    }
+    project.secret_metadata[name] = copy.deepcopy(existing)
+    assert _setup(project, dns_zone="heartwood", public_tls=True, budget=None) == 0
+    assert project.secret_metadata[name] == existing
+    assert not any(entry[0] == "empty secret" for entry in project.writes)
+
+
+def test_setup_refuses_zone_domain_mismatch_without_writes() -> None:
+    project = FakeProject()
+    project.enabled.add("dns.googleapis.com")
+    project.zone_metadata["heartwood"] = {
+        "name": "heartwood",
+        "visibility": "public",
+        "dnsName": "other.example.test.",
+    }
+    assert (
+        _setup(project, dns_zone="heartwood", dns_zone_domain="dev.example.test", budget=None) == 1
+    )
+    assert project.writes == []
+
+
+def test_metadata_after_enablement_preserves_existing_resources() -> None:
+    project = FakeProject()
+    # The disabled APIs hide existing metadata until they are enabled.
+    project.secret_metadata["heartwood-public-tls"] = {
+        "name": f"projects/{_NUMBER}/secrets/heartwood-public-tls",
+        "replication": {"automatic": {}},
+        "versionAliases": {"current": "7"},
+    }
+    project.zone_metadata["heartwood"] = {
+        "name": "heartwood",
+        "dnsName": "example.test.",
+        "visibility": "public",
+        "nameServers": ["ns-cloud.example.test."],
+    }
+    for name, (_, permissions) in gke_project.TLS_ROLES.items():
+        project.roles[name] = {
+            "name": f"projects/{_PROJECT}/roles/{name}",
+            "stage": "GA",
+            "includedPermissions": list(permissions),
+        }
+    assert (
+        _setup(
+            project,
+            dns_zone="heartwood",
+            dns_zone_domain="example.test",
+            public_tls=True,
+            budget=None,
+        )
+        == 0
+    )
+    assert not any(
+        entry[0] in {"empty secret", "create role", "create zone"} for entry in project.writes
+    )
+    assert "roles/iam.roleAdmin" not in _granted(project, _CALLER)
+
+
+def test_conditional_dns_and_backup_grants_are_preserved() -> None:
+    project = FakeProject()
+    assert project.policy is not None
+    # Setup must only replace the unconditional DNS and backup grants.
+    for role in ("roles/dns.admin", "roles/gkebackup.admin"):
+        project.policy["bindings"].extend(
+            [
+                {"role": role, "members": [_OPERATOR]},
+                {
+                    "role": role,
+                    "members": [_OPERATOR],
+                    "condition": {
+                        "title": "independent",
+                        "expression": "request.time < timestamp('2030-01-01T00:00:00Z')",
+                    },
+                },
+            ]
+        )
+    assert _setup(project, dns_zone="heartwood", backup=False, budget=None) == 0
+    for role in ("roles/dns.admin", "roles/gkebackup.admin"):
+        assert [
+            binding["condition"]["title"]
+            for binding in project.policy["bindings"]
+            if binding["role"] == role and _OPERATOR in binding["members"]
+        ] == ["independent"]
+
+
+def test_setup_preserves_existing_provider_secret_and_never_reads_versions() -> None:
+    project = FakeProject()
+    project.enabled.add("secretmanager.googleapis.com")
+    name = "institution-provider-client"
+    metadata = {
+        "name": f"projects/{_NUMBER}/secrets/{name}",
+        "replication": {"automatic": {}},
+        "versionAliases": {"current": "8"},
+    }
+    project.secret_metadata[name] = copy.deepcopy(metadata)
+    assert _setup(project, provider_client_secret=name, budget=None) == 0
+    assert project.secret_metadata[name] == metadata
+    assert not any(entry[0] == "empty secret" for entry in project.writes)
+    assert not any("/versions/" in url for _, url, _ in project.requests)
+
+
+def test_deployment_role_metadata_denial_stops_before_setup_mutations() -> None:
+    project = FakeProject()
+    project.enabled.add("iam.googleapis.com")
+    project.metadata_denied = True
+    lines: list[str] = []
+    assert _setup(project, lines, deployment="dev", budget=None) == 1
+    assert project.writes == []
+    assert any("Cannot verify custom role heartwoodDeploymentFunction" in line for line in lines)
+
+
+def test_existing_matching_deployment_and_qualification_roles_do_not_grant_role_admin() -> None:
+    project = FakeProject()
+    project.enabled.add("iam.googleapis.com")
+    for name in (
+        "heartwoodDeploymentFunction",
+        "heartwoodQualification",
+        gke_project.REGISTRY_POLICY_ROLE,
+    ):
+        permissions = (
+            gke_project.REGISTRY_POLICY_PERMISSIONS
+            if name == gke_project.REGISTRY_POLICY_ROLE
+            else gke_project.CONNECT_PERMISSIONS
+        )
+        project.roles[name] = {
+            "name": f"projects/{_PROJECT}/roles/{name}",
+            "stage": "GA",
+            "includedPermissions": list(permissions),
+        }
+    assert _setup(project, deployment="dev", qualification=True, budget=None) == 0
+    assert "roles/iam.roleAdmin" not in _granted(project, _CALLER)
+
+
+@pytest.mark.parametrize(
+    ("role", "options"),
+    [
+        ("heartwoodDeploymentFunction", {"deployment": "dev"}),
+        ("heartwoodQualification", {"qualification": True}),
+    ],
+)
+@pytest.mark.parametrize(
+    "bad", [{"stage": "DISABLED"}, {"name": "projects/other-project/roles/other"}]
+)
+def test_setup_rejects_inactive_or_mismatched_federation_roles(
+    role: str,
+    options: dict[str, Any],
+    bad: dict[str, str],
+) -> None:
+    project = FakeProject()
+    project.enabled.add("iam.googleapis.com")
+    project.roles[role] = {
+        "name": f"projects/{_PROJECT}/roles/{role}",
+        "stage": "GA",
+        "includedPermissions": list(gke_project.CONNECT_PERMISSIONS),
+        **bad,
+    }
+    assert _setup(project, budget=None, **options) == 1
+    assert project.writes == []
+
+
+def test_setup_exports_exact_nonsecret_github_variables(tmp_path: Path) -> None:
+    project = FakeProject()
+    project.enabled.add("dns.googleapis.com")
+    project.zone_metadata["heartwood"] = {
+        "name": "heartwood",
+        "dnsName": "example.test.",
+        "visibility": "public",
+        "nameServers": ["ns-cloud.example.test."],
+    }
+    options: dict[str, Any] = {
+        "deployment": "dev",
+        "qualification": True,
+        "dns_zone": "heartwood",
+        "dns_name": "dev.example.test",
+        "github_variable_dir": tmp_path,
+        "budget": None,
+    }
+    assert _setup(project, **options) == 0
+    dev = dict(line.split("=", 1) for line in (tmp_path / "dev.env").read_text().splitlines())
+    assert project.deployment_function is not None
+    assert dev == {
+        "WORKLOAD_IDENTITY_PROVIDER": (
+            f"projects/{_NUMBER}/locations/global/workloadIdentityPools/github/providers/heartwood"
+        ),
+        "DEPLOYMENT_SERVICE_ACCOUNT": f"heartwood-deployment@{_PROJECT}.iam.gserviceaccount.com",
+        "DEPLOYMENT_FUNCTION_URL": project.deployment_function["serviceConfig"]["uri"],
+        "CONSOLE_URL": "https://dev.example.test",
+    }
+    qualification = dict(
+        line.split("=", 1) for line in (tmp_path / "gke-qualification.env").read_text().splitlines()
+    )
+    assert set(qualification) == {
+        "WORKLOAD_IDENTITY_PROVIDER",
+        "QUALIFICATION_SERVICE_ACCOUNT",
+        "QUALIFICATION_REGISTRY",
+        "GKE_PROJECT",
+        "GKE_LOCATION",
+        "GKE_CLUSTER",
+    }
+    assert _setup(project, **options) == 0
+    (tmp_path / "dev.env").write_text("existing review")
+    assert _setup(project, **options) == 1
+    assert (tmp_path / "dev.env").read_text() == "existing review"
+
+
+@pytest.mark.parametrize("role_type", ["heartwoodDeploymentFunction", "heartwoodCertificate"])
+@pytest.mark.parametrize("permissions", [None, [], ["valid", None]])
+def test_setup_refuses_incomplete_role_permission_metadata(
+    role_type: str, permissions: object
+) -> None:
+    project = FakeProject()
+    project.enabled.update({"iam.googleapis.com", "secretmanager.googleapis.com"})
+    project.roles[role_type] = {
+        "name": f"projects/{_PROJECT}/roles/{role_type}",
+        "stage": "GA",
+        "includedPermissions": permissions,
+    }
+    options: dict[str, Any] = (
+        {"deployment": "dev"}
+        if role_type == "heartwoodDeploymentFunction"
+        else {"dns_zone": "heartwood", "public_tls": True}
+    )
+    assert _setup(project, budget=None, **options) == 1
+    assert project.writes == []
+
+
+def test_variable_output_and_encrypted_key_paths_cannot_overlap(tmp_path: Path) -> None:
+    project = FakeProject()
+    assert (
+        _setup(
+            project,
+            budget=None,
+            qualification=True,
+            github_variable_dir=tmp_path,
+            encrypt_to=tmp_path / "certificate.pem",
+            output=tmp_path / "gke-qualification.env",
+        )
+        == 1
+    )
+    assert project.writes == []
+
+
+def test_variable_output_refuses_nonregular_file_before_setup(tmp_path: Path) -> None:
+    project = FakeProject()
+    fifo = tmp_path / "gke-qualification.env"
+    os.mkfifo(fifo)
+    assert _setup(project, budget=None, qualification=True, github_variable_dir=tmp_path) == 1
+    assert project.writes == []
+
+
+def test_variable_file_comparison_preserves_different_line_endings(tmp_path: Path) -> None:
+    project = FakeProject()
+    options: dict[str, Any] = {
+        "qualification": True,
+        "github_variable_dir": tmp_path,
+        "budget": None,
+    }
+    assert _setup(project, **options) == 0
+    path = tmp_path / "gke-qualification.env"
+    different = path.read_bytes().replace(b"\n", b"\r\n")
+    path.write_bytes(different)
+    assert _setup(project, **options) == 1
+    assert path.read_bytes() == different
+
+
+def test_setup_refuses_conflicting_registry_policy_manager_role() -> None:
+    project = FakeProject()
+    project.enabled.add("iam.googleapis.com")
+    name = gke_project.REGISTRY_POLICY_ROLE
+    project.roles[name] = {
+        "name": f"projects/{_PROJECT}/roles/{name}",
+        "stage": "GA",
+        "includedPermissions": ["artifactregistry.repositories.delete"],
+    }
+    assert _setup(project, qualification=True, budget=None) == 1
+    assert project.writes == []

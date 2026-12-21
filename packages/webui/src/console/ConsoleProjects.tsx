@@ -35,6 +35,7 @@ import {
   projectView,
   sessionAddress,
 } from "./projectViews";
+import { RedeemInvitation } from "./RedeemInvitation";
 import {
   changingRefreshMilliseconds,
   failedRefreshMilliseconds,
@@ -356,6 +357,11 @@ export const ConsoleProjects = ({
               />
             ))}
           </ul>)}
+      <RedeemInvitation
+        csrfToken={csrfToken}
+        onChanged={refresh}
+        onSignedOut={onSignedOut}
+      />
     </section>
   );
 };

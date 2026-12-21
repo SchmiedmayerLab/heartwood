@@ -22,7 +22,13 @@ binding of that role for the operator on the project is removed. The operator al
 receives ``roles/gkebackup.viewer``, with which the cost check and the removal list the
 backup plans and backups of Backup for GKE. With ``--backup``, the setup enables the
 Backup for GKE API and grants the operator ``roles/gkebackup.admin``, which a deployment
-with backups needs; without it, that role of the operator is removed.
+with backups needs. Use ``--no-backup`` to remove that role of the operator.
+
+With ``--dns-zone-domain DOMAIN``, setup creates or verifies a public managed zone
+and prints its authoritative name servers. With ``--public-tls``, it prepares empty
+persistent certificate storage and scoped operator roles. A named
+``--provider-client-secret`` prepares a secret container and scoped accessor for the
+institutional credential. Neither setup option reads or writes a secret value.
 
 With ``--deployment ENVIRONMENT``, ``setup`` also prepares deployments of the platform
 from the GitHub environment of that name: a workload identity pool and provider that
@@ -40,8 +46,10 @@ accepts only tokens of that environment's qualification workflow on main, the id
 the project's clusters and write to the Artifact Registry repository
 ``heartwood-qualification``, and that repository for the qualification's own test images,
 whose images are deleted 14 days after they were pushed and which the service account of
-the cluster's nodes may read once the cluster is deployed. It prints the values for the
-variables of the GitHub environment. No key is created.
+the cluster's nodes may read once the cluster is deployed. The operator receives a
+custom policy-management role on that qualification repository only, so an approved
+qualification deployment grants the dedicated node account reader access after creation.
+Setup prints the values for the GitHub environment. No key is created.
 
 ``cost`` lists the clusters, VMs, disks, addresses, forwarding rules, backup plans and
 backups of a project with an estimated cost per hour from list prices, the state of each
@@ -56,7 +64,9 @@ into the request header.
 
 Usage: gke_project.py setup --project ID [--budget USD | --no-budget] [--alert-email ADDRESS]
            [--encrypt-to CERTIFICATE [--output FILE] [--new-key]] [--dns-zone ZONE]
-           [--backup] [--deployment ENVIRONMENT] [--qualification] [--yes]
+           [--dns-zone-domain DOMAIN] [--dns-name HOST] [--public-tls]
+           [--provider-client-secret SECRET] [--backup | --no-backup]
+           [--deployment ENVIRONMENT] [--qualification] [--github-variable-dir DIRECTORY] [--yes]
        gke_project.py cost --project ID
 """
 
@@ -153,6 +163,11 @@ QUALIFICATION_ROLE = "heartwoodQualification"
 REGISTRY = "heartwood-qualification"
 REGISTRY_WRITER = "roles/artifactregistry.writer"
 REGISTRY_READER = "roles/artifactregistry.reader"
+REGISTRY_POLICY_ROLE = "heartwoodQualificationRegistryPolicyManager"
+REGISTRY_POLICY_PERMISSIONS = (
+    "artifactregistry.repositories.getIamPolicy",
+    "artifactregistry.repositories.setIamPolicy",
+)
 REGISTRY_CLEANUP = "delete-after-14-days"
 REGISTRY_POLICIES = [
     {
@@ -165,6 +180,7 @@ REGISTRY_POLICIES = [
 ROLE_TITLES = {
     DEPLOYMENT_ROLE: "Heartwood deployment function",
     QUALIFICATION_ROLE: "Heartwood GKE qualification",
+    REGISTRY_POLICY_ROLE: "Heartwood qualification registry policy manager",
 }
 WORKLOAD_IDENTITY_USER = "roles/iam.workloadIdentityUser"
 INVOKER = "roles/run.invoker"
@@ -255,6 +271,27 @@ DNS_ROLE = "roles/dns.admin"
 # Backup for GKE: the operator always lists backup plans and backups, so that the cost
 # check and a removal can show that none is left, and manages them only for a deployment
 # with backups.
+SECRET_SERVICE = "secretmanager.googleapis.com"
+TLS_SECRET = "heartwood-public-tls"
+TLS_ROLE = "heartwoodCertificate"
+TLS_POLICY_ROLE = "heartwoodCertificatePolicyManager"
+TLS_ROLES = {
+    TLS_ROLE: (
+        "Heartwood certificate persistence",
+        (
+            "secretmanager.secrets.get",
+            "secretmanager.secrets.update",
+            "secretmanager.versions.list",
+            "secretmanager.versions.access",
+            "secretmanager.versions.add",
+        ),
+    ),
+    TLS_POLICY_ROLE: (
+        "Heartwood certificate policy manager",
+        ("secretmanager.secrets.getIamPolicy", "secretmanager.secrets.setIamPolicy"),
+    ),
+}
+DNS_SERVICE = "dns.googleapis.com"
 BACKUP_SERVICE = "gkebackup.googleapis.com"
 BACKUP_API = f"https://{BACKUP_SERVICE}/v1"
 BACKUP_VIEWER = "roles/gkebackup.viewer"
@@ -537,6 +574,7 @@ class Grant:
     member: str
     role: str
     condition: str | None = None
+    title: str | None = None
 
     def command(self) -> list[str]:
         """Return the gcloud flags that add this binding."""
@@ -544,11 +582,15 @@ class Grant:
         if self.condition is None:
             return [*flags, "--condition=None"]
         # The expression contains commas, so the key-value pairs use another delimiter.
-        title = "Access the OpenTofu state bucket" if self.role == STATE_ROLE else IAM_ADMIN_TITLE
+        title = self.title or (
+            "Access the OpenTofu state bucket" if self.role == STATE_ROLE else IAM_ADMIN_TITLE
+        )
         return [*flags, f"--condition=^;^title={title};expression={self.condition}"]
 
     def describe(self) -> str:
         """Return the grant for the plan and the log."""
+        if self.title and self.condition:
+            return f"{self.role} to {self.member}, with condition {self.condition}"
         if self.role == STATE_ROLE and self.condition:
             return f"{self.role} to {self.member}, limited to the OpenTofu state bucket"
         limited = f", limited to granting {NODE_ROLE}" if self.condition else ""
@@ -594,8 +636,15 @@ class Options:
     new_key: bool = False
     yes: bool = False
     dns_zone: str | None = None
+    # Explicit domain when the setup must create a public managed zone.
+    dns_zone_domain: str | None = None
+    dns_name: str | None = None
+    # Persistent, empty secret containers; values are never part of project setup.
+    public_tls: bool = False
+    provider_client_secret: str | None = None
+    github_variable_dir: Path | None = None
     # Whether the operator manages backups and restores of Backup for GKE.
-    backup: bool = False
+    backup: bool | None = None
     # The GitHub environment whose workflow may deploy the platform to this project.
     deployment: str | None = None
     # Whether the GKE qualification workflow may qualify this project's cluster.
@@ -623,6 +672,10 @@ class Survey:
     keys: list[str]
     # The IAM policy of the managed zone of --dns-zone.
     zone_policy: dict[str, Any] | None = None
+    zone_description: dict[str, Any] | None = None
+    create_zone: bool = False
+    secrets: dict[str, dict[str, Any] | None] = field(default_factory=dict)
+    tls_roles: dict[str, dict[str, Any] | None] = field(default_factory=dict)
     # With --deployment or --qualification: whether the pool exists, and each provider and
     # role as found, by name.
     pool: bool = False
@@ -632,7 +685,6 @@ class Survey:
     # service account of the cluster's nodes exists.
     registry: dict[str, Any] | None = None
     registry_policy: dict[str, Any] = field(default_factory=dict)
-    nodes: bool = False
     apis: list[str] = field(default_factory=list)
     new_accounts: list[str] = field(default_factory=list)
     project_grants: list[Grant] = field(default_factory=list)
@@ -641,7 +693,7 @@ class Survey:
     zone_grants: list[Grant] = field(default_factory=list)
     # Project roles of the operator that a zone-level grant replaces.
     project_removals: list[Grant] = field(default_factory=list)
-    # The operator's management of Backup for GKE, which a setup without --backup removes.
+    # The operator's management of Backup for GKE, removed only with --no-backup.
     backup_removals: list[Grant] = field(default_factory=list)
     # Bindings on the qualification registry.
     registry_grants: list[Grant] = field(default_factory=list)
@@ -835,7 +887,6 @@ class Setup:
         self.deployment_ready = False
         # Whether the qualification's environment can sign in, and whether in addition the
         # cluster's nodes can pull from its registry.
-        self.qualification_signin = False
         self.qualification_ready = False
 
     # Survey, before any change.
@@ -852,6 +903,81 @@ class Setup:
                 f"gcloud impersonates {configured}. The setup runs as your own account: "
                 f"unset {variable} and run gcloud config unset auth/impersonate_service_account."
             )
+
+    def _optional_resource(self, url: str, name: str) -> dict[str, Any] | None:
+        """An absent resource is a 404. A denied or malformed read is never absence."""
+        try:
+            resource = self.api("GET", url, None)
+        except ApiError as error:
+            if error.status == 404:
+                return None
+        except Exception:
+            pass
+        else:
+            if isinstance(resource, dict) and "error" not in resource:
+                return resource
+        raise SetupError(f"Cannot verify {name}; no setup changes were made.")
+
+    def _requested_secrets(self) -> list[str]:
+        options = self.options
+        return [
+            *([TLS_SECRET] if options.public_tls else []),
+            *([options.provider_client_secret] if options.provider_client_secret else []),
+        ]
+
+    def _secret_metadata(self, enabled: set[str], number: str) -> dict[str, dict[str, Any] | None]:
+        """Validate declared secret metadata without reading any versions or values."""
+        result: dict[str, dict[str, Any] | None] = {}
+        for name in self._requested_secrets():
+            secret = None
+            if SECRET_SERVICE in enabled:
+                secret = self._optional_resource(
+                    f"https://{SECRET_SERVICE}/v1/projects/{self.project}/secrets/{name}",
+                    f"Secret Manager secret {name}",
+                )
+            if secret is not None and (
+                secret.get("name") != f"projects/{number}/secrets/{name}"
+                or secret.get("expireTime")
+                or secret.get("ttl")
+            ):
+                raise SetupError(f"Secret Manager secret {name} has unexpected identity or expiry.")
+            result[name] = secret
+        return result
+
+    @staticmethod
+    def _role_permissions(role: dict[str, Any], name: str) -> list[str]:
+        permissions = role.get("includedPermissions")
+        if (
+            not isinstance(permissions, list)
+            or not permissions
+            or not all(isinstance(permission, str) and permission for permission in permissions)
+            or len(set(permissions)) != len(permissions)
+        ):
+            raise SetupError(f"Custom role {name} has incomplete permission metadata.")
+        return sorted(permissions)
+
+    def _certificate_roles(self, enabled: set[str]) -> dict[str, dict[str, Any] | None]:
+        """Reuse exact active TLS roles; never rewrite a differing role."""
+        roles: dict[str, dict[str, Any] | None] = {}
+        if self.options.public_tls:
+            for name, (_, permissions) in TLS_ROLES.items():
+                role = (
+                    self._optional_resource(
+                        f"https://iam.googleapis.com/v1/projects/{self.project}/roles/{name}",
+                        f"custom role {name}",
+                    )
+                    if "iam.googleapis.com" in enabled
+                    else None
+                )
+                if role is not None and (
+                    role.get("name") != f"projects/{self.project}/roles/{name}"
+                    or role.get("stage") != "GA"
+                    or role.get("deleted")
+                    or self._role_permissions(role, name) != sorted(permissions)
+                ):
+                    raise SetupError(f"Custom role {name} differs from the required active role.")
+                roles[name] = role
+        return roles
 
     def survey(self) -> Survey:
         """Read the project and decide what will change."""
@@ -906,19 +1032,57 @@ class Setup:
         keys: list[str] = []
         if options.encrypt_to is not None and OPERATOR in accounts:
             keys = self._keys()
-        zone_policy = None
+        zone_policy: dict[str, Any] | None = None
+        zone_description: dict[str, Any] | None = None
+        create_zone = False
         if options.dns_zone is not None:
-            # Fails when the zone does not exist in the project.
-            zone_policy = (
-                gcloud.json(
-                    "dns",
-                    "managed-zones",
-                    "get-iam-policy",
-                    options.dns_zone,
-                    f"--project={project}",
+            if options.dns_zone_domain or options.dns_name:
+                if DNS_SERVICE in enabled:
+                    zone_description = self._optional_resource(
+                        f"https://{DNS_SERVICE}/dns/v1/projects/{project}/managedZones/{options.dns_zone}",
+                        f"Cloud DNS zone {options.dns_zone}",
+                    )
+                if zone_description is None:
+                    if not options.dns_zone_domain:
+                        raise SetupError("The DNS zone is missing; specify --dns-zone-domain.")
+                    create_zone = True
+                    domain = options.dns_zone_domain
+                else:
+                    actual = zone_description.get("dnsName")
+                    if (
+                        zone_description.get("name") != options.dns_zone
+                        or zone_description.get("visibility") != "public"
+                        or not isinstance(actual, str)
+                        or (options.dns_zone_domain and actual != options.dns_zone_domain + ".")
+                    ):
+                        raise SetupError("The managed zone differs from the requested public zone.")
+                    domain = actual.rstrip(".")
+                if (
+                    options.dns_name
+                    and domain
+                    and not (options.dns_name == domain or options.dns_name.endswith("." + domain))
+                ):
+                    raise SetupError("The console DNS name is outside the managed zone.")
+            if create_zone:
+                zone_policy = {}
+            else:
+                zone_policy = (
+                    gcloud.json(
+                        "dns",
+                        "managed-zones",
+                        "get-iam-policy",
+                        options.dns_zone,
+                        f"--project={project}",
+                    )
+                    or {}
                 )
-                or {}
-            )
+        number = str(described.get("projectNumber", ""))
+        if self._requested_secrets() and policy is None:
+            raise SetupError("Cannot verify the existing project IAM policy.")
+        if self._requested_secrets() and not re.fullmatch(r"[1-9][0-9]*", number):
+            raise SetupError("Cannot verify the project number for Secret Manager.")
+        secrets = self._secret_metadata(enabled, number)
+        tls_roles = self._certificate_roles(enabled)
         pool = False
         providers: dict[str, dict[str, Any] | None] = {}
         roles: dict[str, dict[str, Any] | None] = {}
@@ -941,8 +1105,13 @@ class Setup:
                     else None
                 )
             for name in self._roles():
-                roles[name] = gcloud.optional_json(
-                    "iam", "roles", "describe", name, f"--project={project}"
+                roles[name] = (
+                    self._optional_resource(
+                        f"https://iam.googleapis.com/v1/projects/{project}/roles/{name}",
+                        f"custom role {name}",
+                    )
+                    if "iam.googleapis.com" in enabled
+                    else None
                 )
             # A deleted pool, provider or role keeps its name for 30 days, and a provider
             # with audiences of its own accepts tokens that were requested for them; the
@@ -956,9 +1125,20 @@ class Setup:
                 if item is not None
                 and (item.get("state", "ACTIVE") != "ACTIVE" or item.get("disabled"))
             ]
-            unusable += [
-                f"role {name}" for name, item in roles.items() if item and item.get("deleted")
-            ]
+            for name, item in roles.items():
+                if item is None:
+                    continue
+                if item.get("name") != f"projects/{project}/roles/{name}":
+                    raise SetupError(f"Custom role {name} has an unexpected identity.")
+                if item.get("deleted") or item.get("stage") != "GA":
+                    unusable.append(f"role {name}")
+                permissions = self._role_permissions(item, name)
+                if name == REGISTRY_POLICY_ROLE and permissions != sorted(
+                    REGISTRY_POLICY_PERMISSIONS
+                ):
+                    raise SetupError(
+                        f"Custom role {name} differs from its required policy permissions."
+                    )
             if unusable:
                 raise SetupError(
                     f"The {' and the '.join(unusable)} of the project is deleted or disabled; "
@@ -974,20 +1154,23 @@ class Setup:
                     )
         registry: dict[str, Any] | None = None
         registry_policy: dict[str, Any] = {}
-        nodes = False
         if options.qualification:
-            nodes = gcloud.succeeds(
-                "iam",
-                "service-accounts",
-                "describe",
-                _account_email(NODES, project),
-                f"--project={project}",
-            )
-            # Fails like a missing repository while the Artifact Registry API is disabled.
-            registry = gcloud.optional_json(
-                "artifacts", "repositories", "describe", *self._registry()
-            )
+            # Discover the repository again after enabling its API. An access denial
+            # is not evidence that a repository or its existing policy is absent.
+            if "artifactregistry.googleapis.com" in enabled:
+                registry = self._optional_resource(
+                    f"https://artifactregistry.googleapis.com/v1/projects/{project}"
+                    f"/locations/{REGION}/repositories/{REGISTRY}",
+                    "qualification repository",
+                )
             if registry is not None:
+                if (
+                    registry.get("format") != "DOCKER"
+                    or registry.get("mode", "STANDARD_REPOSITORY") != "STANDARD_REPOSITORY"
+                ):
+                    raise SetupError(
+                        "The qualification repository is not a standard Docker repository."
+                    )
                 registry_policy = (
                     gcloud.json("artifacts", "repositories", "get-iam-policy", *self._registry())
                     or {}
@@ -1009,12 +1192,15 @@ class Setup:
             bucket=bucket,
             keys=keys,
             zone_policy=zone_policy,
+            zone_description=zone_description,
+            create_zone=create_zone,
+            secrets=secrets,
+            tls_roles=tls_roles,
             pool=pool,
             providers=providers,
             roles=roles,
             registry=registry,
             registry_policy=registry_policy,
-            nodes=nodes,
         )
         self._plan(survey)
         return survey
@@ -1031,7 +1217,7 @@ class Setup:
         options = self.options
         return [
             *([DEPLOYMENT_ROLE] if options.deployment is not None else []),
-            *([QUALIFICATION_ROLE] if options.qualification else []),
+            *([QUALIFICATION_ROLE, REGISTRY_POLICY_ROLE] if options.qualification else []),
         ]
 
     def _pool(self) -> list[str]:
@@ -1071,8 +1257,11 @@ class Setup:
         )
 
     def _role_current(self, survey: Survey, name: str) -> bool:
-        found = survey.roles.get(name) or {}
-        return sorted(found.get("includedPermissions", [])) == sorted(CONNECT_PERMISSIONS)
+        found = survey.roles.get(name)
+        permissions = (
+            REGISTRY_POLICY_PERMISSIONS if name == REGISTRY_POLICY_ROLE else CONNECT_PERMISSIONS
+        )
+        return found is not None and self._role_permissions(found, name) == sorted(permissions)
 
     def _cleanup_current(self, survey: Survey) -> bool:
         """Return whether the repository deletes images of any tag after 14 days.
@@ -1103,6 +1292,52 @@ class Setup:
             "--format=value(name.basename())",
         ).split()
 
+    def _secret_grants(self, number: str, operator: str) -> list[Grant]:
+        """Project IAM conditions scope each operator role to one secret and its versions."""
+
+        def scope(name: str, *, versions: bool = False) -> str:
+            resource = f"projects/{number}/secrets/{name}"
+            secret = (
+                "resource.type == 'secretmanager.googleapis.com/Secret' "
+                f"&& resource.name == '{resource}'"
+            )
+            if not versions:
+                return secret
+            version = (
+                "resource.type == 'secretmanager.googleapis.com/SecretVersion' "
+                f"&& resource.name.startsWith('{resource}/versions/')"
+            )
+            return f"({secret}) || ({version})"
+
+        grants: list[Grant] = []
+        if self.options.public_tls:
+            grants.extend(
+                (
+                    Grant(
+                        operator,
+                        f"projects/{self.project}/roles/{TLS_ROLE}",
+                        scope(TLS_SECRET, versions=True),
+                        "HeartwoodTLSAccess",
+                    ),
+                    Grant(
+                        operator,
+                        f"projects/{self.project}/roles/{TLS_POLICY_ROLE}",
+                        scope(TLS_SECRET),
+                        "HeartwoodTLSOnly",
+                    ),
+                )
+            )
+        if name := self.options.provider_client_secret:
+            grants.append(
+                Grant(
+                    operator,
+                    "roles/secretmanager.secretAccessor",
+                    scope(name, versions=True),
+                    "HeartwoodProviderOnly",
+                )
+            )
+        return grants
+
     def _plan(self, survey: Survey) -> None:
         options, project = self.options, self.project
         limit = options.budget is not None
@@ -1113,6 +1348,8 @@ class Setup:
         for api in [
             *(DEPLOYMENT_APIS if deployment else ()),
             *(QUALIFICATION_APIS if qualification else ()),
+            *([SECRET_SERVICE] if self._requested_secrets() else []),
+            *([DNS_SERVICE] if options.dns_zone_domain else []),
         ]:
             if api not in wanted:
                 wanted.append(api)
@@ -1132,11 +1369,12 @@ class Setup:
         state = f"resource.name == '{bucket}' || resource.name.startsWith('{bucket}/objects/')"
         grants.append(Grant(operator, STATE_ROLE, state))
         grants.append(Grant(operator, IAM_ADMIN, IAM_ADMIN_CONDITION))
+        grants.extend(self._secret_grants(survey.number, operator))
         grants.append(Grant(operator, BACKUP_VIEWER))
         manage = Grant(operator, BACKUP_ADMIN)
         if options.backup:
             grants.append(manage)
-        elif _holds(survey.policy, manage):
+        elif options.backup is False and _holds(survey.policy, manage):
             survey.backup_removals = [manage]
         account_grants: list[tuple[str, Grant]] = []
         if options.encrypt_to is None:
@@ -1187,10 +1425,10 @@ class Setup:
                 )
             )
             # The cluster's nodes pull the test images from this repository alone.
-            wanted_grants = [Grant(identity, REGISTRY_WRITER)]
-            if survey.nodes:
-                nodes = f"serviceAccount:{_account_email(NODES, project)}"
-                wanted_grants.append(Grant(nodes, REGISTRY_READER))
+            wanted_grants = [
+                Grant(identity, REGISTRY_WRITER),
+                Grant(operator, f"projects/{project}/roles/{REGISTRY_POLICY_ROLE}"),
+            ]
             survey.registry_grants = [
                 grant for grant in wanted_grants if not _holds(survey.registry_policy, grant)
             ]
@@ -1202,10 +1440,16 @@ class Setup:
         held = set(survey.caller_roles or [])
         if "roles/owner" not in held:
             needed = list(CALLER_LIMIT_ROLES) if limit else []
+            role_changes = any(
+                not self._role_current(survey, name) for name in self._roles()
+            ) or any(role is None for role in survey.tls_roles.values())
             for role in [
                 *(CALLER_DEPLOYMENT_ROLES if deployment else ()),
                 *(CALLER_QUALIFICATION_ROLES if qualification else ()),
+                *(("roles/iam.roleAdmin",) if role_changes else ()),
             ]:
+                if role == "roles/iam.roleAdmin" and not role_changes:
+                    continue
                 if role not in needed:
                     needed.append(role)
             if survey.account_grants and not held.intersection(CALLER_ACCOUNT_ROLES):
@@ -1220,12 +1464,7 @@ class Setup:
         if options.dns_zone is not None:
             dns = Grant(operator, DNS_ROLE)
             survey.zone_grants = [] if _holds(survey.zone_policy or {}, dns) else [dns]
-            survey.project_removals = [
-                dns
-                for binding in survey.policy.get("bindings", [])
-                if binding.get("role") == DNS_ROLE
-                and operator.lower() in {item.lower() for item in binding.get("members", [])}
-            ][:1]
+            survey.project_removals = [dns] if _holds(survey.policy, dns) else []
 
     def show(self, survey: Survey) -> None:
         """Print the project and every change the setup will make."""
@@ -1264,10 +1503,40 @@ class Setup:
                 f"Qualification:     from the GitHub environment {QUALIFICATION_ENVIRONMENT} of "
                 f"{REPOSITORY}, by {QUALIFICATION_WORKFLOW} on {PUBLISHED_REF}"
             )
+        legacy = {
+            "roles/storage.admin",
+            STATE_ROLE,
+            "roles/secretmanager.secretAccessor",
+            IAM_ADMIN,
+        }
+        held = set(_roles_of(survey.policy, f"serviceAccount:{self.operator}"))
+        if held.intersection(legacy):
+            out("Review legacy unconditional operator grants after scoped access is verified:")
+            for role in sorted(held.intersection(legacy)):
+                out(f"  {role}")
+        default_compute = f"serviceAccount:{survey.number}-compute@developer.gserviceaccount.com"
+        if "roles/editor" in _roles_of(survey.policy, default_compute):
+            out("Review existing default Compute Editor grant before retiring that account.")
         out("Changes:")
         changes = []
         if survey.apis:
             changes.append(f"enable {' '.join(survey.apis)}")
+        if survey.create_zone:
+            changes.append(
+                f"verify and create the public Cloud DNS zone {options.dns_zone} for "
+                f"{options.dns_zone_domain} if absent"
+            )
+        changes.extend(
+            f"verify and create the empty Secret Manager secret {name} if absent"
+            for name, found in survey.secrets.items()
+            if found is None
+        )
+        changes.extend(
+            f"verify and create the custom role {name} if absent, with permissions "
+            f"{', '.join(TLS_ROLES[name][1])}"
+            for name, found in survey.tls_roles.items()
+            if found is None
+        )
         changes.extend(
             f"create the service account {_account_email(name, self.project)}"
             for name in survey.new_accounts
@@ -1316,7 +1585,12 @@ class Setup:
         for name in self._roles():
             if not self._role_current(survey, name):
                 verb = "create" if survey.roles.get(name) is None else "update"
-                changes.append(f"{verb} the role {name} with {' and '.join(CONNECT_PERMISSIONS)}")
+                permissions = (
+                    REGISTRY_POLICY_PERMISSIONS
+                    if name == REGISTRY_POLICY_ROLE
+                    else CONNECT_PERMISSIONS
+                )
+                changes.append(f"{verb} the role {name} with {' and '.join(permissions)}")
         if options.qualification:
             if survey.registry is None:
                 changes.append(
@@ -1330,11 +1604,10 @@ class Setup:
                 f"grant {grant.describe()} on the repository {REGISTRY}"
                 for grant in survey.registry_grants
             )
-            if not survey.nodes:
-                changes.append(
-                    f"grant no role to the nodes: {_account_email(NODES, self.project)} does not "
-                    "exist; deploy the cluster and run the setup again"
-                )
+            changes.append(
+                "The verified node account receives repository read access during an "
+                "operator qualification deployment"
+            )
         if options.deployment is not None:
             changes.append(
                 f"deploy the function {DEPLOYMENT} where it is missing or differs, and let only "
@@ -1451,18 +1724,59 @@ class Setup:
     def _is_qualification_member(self, member: str) -> bool:
         return self._is_member(member, QUALIFICATION)
 
-    def prepare(self, survey: Survey) -> None:
-        """Enable the APIs, create the operator, grant its roles and create the bucket."""
+    def _prepare_secrets(self, survey: Survey) -> None:
+        """Create only the planned empty containers and exact custom roles."""
+        for name, found in survey.tls_roles.items():
+            if found is None:
+                title, permissions = TLS_ROLES[name]
+                self.gcloud.output(
+                    "iam",
+                    "roles",
+                    "create",
+                    name,
+                    f"--project={self.project}",
+                    f"--title={title}",
+                    f"--permissions={','.join(permissions)}",
+                    "--stage=GA",
+                    "--quiet",
+                )
+                self.gcloud.changed()
+                self.out(f"Created the custom role {name}.")
+        for name, found in survey.secrets.items():
+            if found is None:
+                self.gcloud.output(
+                    "secrets",
+                    "create",
+                    name,
+                    f"--project={self.project}",
+                    "--replication-policy=automatic",
+                )
+                self.gcloud.changed()
+                self.out(f"Created the empty Secret Manager secret {name}.")
+
+    def _enable_apis(self, survey: Survey) -> None:
         if survey.apis:
             self.gcloud.output("services", "enable", f"--project={self.project}", *survey.apis)
             # A newly enabled API refuses calls for a while.
             self.gcloud.changed()
             self.out(f"Enabled {' '.join(survey.apis)}.")
+
+    def prepare(self, survey: Survey) -> None:
+        """Enable the APIs, create the operator, grant its roles and create the bucket."""
+        self._enable_apis(survey)
         if OPERATOR in survey.new_accounts:
             self._create_account(OPERATOR)
+        # Apply any reviewed caller Role Admin grant before creating the custom TLS roles.
+        role_admin = Grant(survey.member, "roles/iam.roleAdmin")
+        early_role_admin = role_admin in survey.project_grants and bool(survey.tls_roles)
+        if early_role_admin:
+            self._grant(role_admin)
+        self._prepare_secrets(survey)
         # The accounts of the spend limit, of deployments and of the qualification receive
         # their roles in the steps that create them.
         for grant in survey.project_grants:
+            if early_role_admin and grant == role_admin:
+                continue
             if not (
                 self._is_limit_member(grant.member)
                 or self._is_deployment_member(grant.member)
@@ -1472,8 +1786,34 @@ class Setup:
         for name, grant in survey.account_grants:
             if name == OPERATOR:
                 self._grant_on_account(name, grant)
+        if survey.create_zone:
+            self.gcloud.output(
+                "dns",
+                "managed-zones",
+                "create",
+                str(self.options.dns_zone),
+                f"--project={self.project}",
+                f"--dns-name={self.options.dns_zone_domain}.",
+                "--description=Heartwood public deployment",
+                "--visibility=public",
+            )
+            self.gcloud.changed()
         for grant in survey.zone_grants:
             self._grant_on_zone(grant)
+        if self.options.dns_zone_domain:
+            zone = self.gcloud.json(
+                "dns",
+                "managed-zones",
+                "describe",
+                str(self.options.dns_zone),
+                f"--project={self.project}",
+            )
+            nameservers = zone.get("nameServers")
+            if zone.get("dnsName") != self.options.dns_zone_domain + "." or not nameservers:
+                raise SetupError("The public zone's DNS name or nameservers could not be verified.")
+            self.out("Delegate the public zone to these authoritative nameservers:")
+            for nameserver in nameservers:
+                self.out(f"  {nameserver}")
         # The project binding goes only after the zone grant is in place.
         for grant in [*survey.project_removals, *survey.backup_removals]:
             self.gcloud.output(
@@ -1482,7 +1822,7 @@ class Setup:
                 self.project,
                 f"--member={grant.member}",
                 f"--role={grant.role}",
-                "--all",
+                "--condition=None",
             )
             self.gcloud.changed()
             self.out(f"Removed {grant.role} of {grant.member} on the project.")
@@ -1758,6 +2098,9 @@ class Setup:
             if self._role_current(survey, name):
                 continue
             verb = "create" if survey.roles.get(name) is None else "update"
+            permissions = (
+                REGISTRY_POLICY_PERMISSIONS if name == REGISTRY_POLICY_ROLE else CONNECT_PERMISSIONS
+            )
             gcloud.output(
                 "iam",
                 "roles",
@@ -1765,12 +2108,33 @@ class Setup:
                 name,
                 f"--project={project}",
                 f"--title={ROLE_TITLES[name]}",
-                f"--permissions={','.join(CONNECT_PERMISSIONS)}",
+                f"--permissions={','.join(permissions)}",
                 "--stage=GA",
                 "--quiet",
             )
             gcloud.changed()
-            self.out(f"The role {name} holds {' and '.join(CONNECT_PERMISSIONS)}.")
+            self.out(f"The role {name} holds {' and '.join(permissions)}.")
+
+    def _github_variables(self, environment: str, variables: dict[str, str]) -> None:
+        """Print and optionally save nonsecret settings for a separately approved GitHub update."""
+        if not all(re.fullmatch(r"[A-Za-z0-9_./:@=-]+", value) for value in variables.values()):
+            raise SetupError("A GitHub environment variable has unexpected syntax.")
+        self.out(f"Variables of the GitHub environment {environment}:")
+        for name, value in variables.items():
+            self.out(f"  {name}={value}")
+        directory = self.options.github_variable_dir
+        if directory is None:
+            return
+        path = directory / f"{environment}.env"
+        content = "".join(f"{name}={value}\n" for name, value in variables.items())
+        if path.is_symlink() or (
+            path.exists() and (not path.is_file() or path.read_bytes() != content.encode())
+        ):
+            raise SetupError(f"{path} is not a matching regular file. Choose a new directory.")
+        if not path.exists():
+            with path.open("xb") as output:
+                output.write(content.encode())
+        self.out(f"Review the nonsecret GitHub environment variables in {path}.")
 
     def deployment(self, survey: Survey) -> None:
         """Set up the identities and the deployment function."""
@@ -1799,10 +2163,14 @@ class Setup:
             self.out("The deployment function reports no address.")
             return
         self.deployment_ready = True
-        self.out(f"Variables of the GitHub environment {environment}:")
-        self.out(f"  WORKLOAD_IDENTITY_PROVIDER={self._provider_resource(survey, environment)}")
-        self.out(f"  DEPLOYMENT_SERVICE_ACCOUNT={_account_email(DEPLOYMENT, project)}")
-        self.out(f"  DEPLOYMENT_FUNCTION_URL={url}")
+        variables = {
+            "WORKLOAD_IDENTITY_PROVIDER": self._provider_resource(survey, environment),
+            "DEPLOYMENT_SERVICE_ACCOUNT": _account_email(DEPLOYMENT, project),
+            "DEPLOYMENT_FUNCTION_URL": url,
+        }
+        if self.options.dns_name:
+            variables["CONSOLE_URL"] = f"https://{self.options.dns_name}"
+        self._github_variables(environment, variables)
 
     def qualification(self, survey: Survey) -> None:
         """Set up the qualification identity and its registry, and print the variables."""
@@ -1846,23 +2214,40 @@ class Setup:
                 "repositories",
                 "add-iam-policy-binding",
                 *self._registry(),
-                f"--member={grant.member}",
-                f"--role={grant.role}",
+                *grant.command(),
             )
             gcloud.changed()
             self.out(f"Granted {grant.describe()} on the repository {REGISTRY}.")
-        self.qualification_signin = True
-        self.qualification_ready = survey.nodes
-        self.out(f"Variables of the GitHub environment {QUALIFICATION_ENVIRONMENT}:")
+        policy = gcloud.json("artifacts", "repositories", "get-iam-policy", *self._registry()) or {}
+        expected = [
+            Grant(f"serviceAccount:{_account_email(QUALIFICATION, project)}", REGISTRY_WRITER),
+            Grant(
+                f"serviceAccount:{self.operator}",
+                f"projects/{project}/roles/{REGISTRY_POLICY_ROLE}",
+            ),
+        ]
+        if not all(_holds(policy, grant) for grant in expected):
+            raise SetupError(
+                "The qualification repository's required direct grants are not verified."
+            )
+        self.qualification_ready = True
         self.out(
-            "  WORKLOAD_IDENTITY_PROVIDER="
-            + self._provider_resource(survey, QUALIFICATION_ENVIRONMENT)
+            "An operator qualification deployment will verify the node account "
+            "and grant registry read access."
         )
-        self.out(f"  QUALIFICATION_SERVICE_ACCOUNT={_account_email(QUALIFICATION, project)}")
-        self.out(f"  QUALIFICATION_REGISTRY={REGION}-docker.pkg.dev/{project}/{REGISTRY}")
-        self.out(f"  GKE_PROJECT={project}")
-        self.out(f"  GKE_LOCATION={CLUSTER_LOCATION}")
-        self.out(f"  GKE_CLUSTER={CLUSTER}")
+        self._github_variables(
+            QUALIFICATION_ENVIRONMENT,
+            {
+                "WORKLOAD_IDENTITY_PROVIDER": self._provider_resource(
+                    survey, QUALIFICATION_ENVIRONMENT
+                ),
+                "QUALIFICATION_SERVICE_ACCOUNT": _account_email(QUALIFICATION, project),
+                "QUALIFICATION_REGISTRY": f"{REGION}-docker.pkg.dev/{project}/{REGISTRY}",
+                "GKE_PROJECT": project,
+                "GKE_LOCATION": CLUSTER_LOCATION,
+                "GKE_CLUSTER": CLUSTER,
+            },
+        )
 
     def _only_invoker(self) -> None:
         """Leave the deployment identity as the only invoker in the function's own policy.
@@ -1980,7 +2365,8 @@ class Setup:
                 )
                 if sealed.returncode != 0:
                     raise SetupError(f"The key could not be encrypted: {sealed.stderr.strip()}")
-                shutil.copyfile(encrypted, options.output)
+                with encrypted.open("rb") as source, options.output.open("xb") as output:
+                    shutil.copyfileobj(source, output)
                 options.output.chmod(0o644)
             except (SetupError, OSError) as error:
                 # The key exists only in the temporary directory, so it is deleted again.
@@ -2020,6 +2406,25 @@ class Setup:
     def run(self) -> int:
         """Survey, confirm, apply the steps and state whether the spend limit is active."""
         try:
+            if self.options.github_variable_dir is not None:
+                if not self.options.github_variable_dir.is_dir():
+                    raise SetupError("The GitHub variable output directory must exist.")
+                if not self._environments():
+                    raise SetupError(
+                        "GitHub variable output needs --deployment or --qualification."
+                    )
+                if self.options.deployment and not self.options.dns_name:
+                    raise SetupError("GitHub deployment variable output needs --dns-name.")
+                for environment in self._environments():
+                    destination = self.options.github_variable_dir / f"{environment}.env"
+                    if self.options.encrypt_to is not None and (
+                        destination.resolve() == self.options.output.resolve()
+                    ):
+                        raise SetupError("Encrypted key and GitHub variable output paths overlap.")
+                    if destination.is_symlink() or (
+                        destination.exists() and not destination.is_file()
+                    ):
+                        raise SetupError("GitHub variable output must be a regular file.")
             survey = self.survey()
             self._check_key_output(survey)
         except (SetupError, OSError) as error:
@@ -2035,6 +2440,30 @@ class Setup:
                 return 1 if answer is None else 0
         status = 0
         try:
+            metadata_apis = set()
+            if self._requested_secrets():
+                metadata_apis.add(SECRET_SERVICE)
+            if self.options.public_tls or self._roles():
+                metadata_apis.add("iam.googleapis.com")
+            if self.options.dns_zone_domain:
+                metadata_apis.add(DNS_SERVICE)
+            if self.options.qualification:
+                metadata_apis.add("artifactregistry.googleapis.com")
+            if metadata_apis.intersection(survey.apis):
+                # Disabled APIs can hide existing persistent resources. Resolve metadata
+                # after the approved enablement and before any creation or policy write.
+                self._enable_apis(survey)
+                survey = self.survey()
+                if metadata_apis.intersection(survey.apis):
+                    raise SetupError("Resource metadata APIs are not active yet; rerun setup.")
+                self.show(survey)
+                if (
+                    not self.options.yes
+                    and (self.ask("Apply the verified setup changes? [y/N] ") or "").strip().lower()
+                    != "y"
+                ):
+                    self.out("Stopped after API enablement.")
+                    return 1
             self.prepare(survey)
             if self.options.budget is not None:
                 self.spend_limit(survey)
@@ -2073,14 +2502,6 @@ class Setup:
         if self.options.qualification:
             if self.qualification_ready:
                 self.out(f"The environment {QUALIFICATION_ENVIRONMENT} can sign in to the project.")
-            elif self.qualification_signin:
-                self.out(
-                    f"The environment {QUALIFICATION_ENVIRONMENT} can sign in to the project, but "
-                    f"the cluster's nodes can NOT pull from {REGISTRY}: "
-                    f"{_account_email(NODES, self.project)} does not exist; deploy the cluster "
-                    "and run the command again."
-                )
-                status = 1
             else:
                 self.out(
                     f"The environment {QUALIFICATION_ENVIRONMENT} can NOT sign in to the project; "
@@ -2475,6 +2896,26 @@ def _dns_zone(value: str) -> str:
     return value
 
 
+def _dns_domain(value: str) -> str:
+    value = value.removesuffix(".").lower()
+    if (
+        len(value) > 253
+        or "." not in value
+        or not all(
+            re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+            for label in value.split(".")
+        )
+    ):
+        raise argparse.ArgumentTypeError("expected a public DNS hostname")
+    return value
+
+
+def _secret_name(value: str) -> str:
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,255}", value) or value == TLS_SECRET:
+        raise argparse.ArgumentTypeError("expected a separate Secret Manager client secret name")
+    return value
+
+
 def _budget(value: str) -> int:
     if not value.isdigit() or int(value) <= 0:
         raise argparse.ArgumentTypeError("the budget is a positive whole number of USD")
@@ -2499,6 +2940,24 @@ def parse(argv: Iterable[str] | None = None) -> argparse.Namespace:
         help="Cloud DNS managed zone of the platform's records, administered by the operator",
     )
     setup.add_argument(
+        "--dns-zone-domain",
+        type=_dns_domain,
+        help="public DNS domain, to create or check the managed zone",
+    )
+    setup.add_argument(
+        "--dns-name", type=_dns_domain, help="console hostname, under the managed zone"
+    )
+    setup.add_argument(
+        "--public-tls",
+        action="store_true",
+        help="prepare persistent public TLS storage and scoped operator access",
+    )
+    setup.add_argument(
+        "--provider-client-secret",
+        type=_secret_name,
+        help="prepare the named Secret Manager container for the provider credential",
+    )
+    setup.add_argument(
         "--deployment",
         choices=sorted(DEPLOYMENT_ENVIRONMENTS),
         metavar="ENVIRONMENT",
@@ -2521,10 +2980,24 @@ def parse(argv: Iterable[str] | None = None) -> argparse.Namespace:
     setup.add_argument(
         "--new-key", action="store_true", help="replace the existing keys with a new one"
     )
-    setup.add_argument(
+    backups = setup.add_mutually_exclusive_group()
+    backups.add_argument(
         "--backup",
+        dest="backup",
         action="store_true",
+        default=None,
         help="let the operator manage Backup for GKE, for a deployment with backups",
+    )
+    backups.add_argument(
+        "--no-backup",
+        dest="backup",
+        action="store_false",
+        help="remove the operator's backup management role explicitly",
+    )
+    setup.add_argument(
+        "--github-variable-dir",
+        type=Path,
+        help="write nonsecret GitHub environment variable files to this existing directory",
     )
     setup.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     checked = commands.add_parser("cost", help=cost.__doc__)
@@ -2536,6 +3009,12 @@ def parse(argv: Iterable[str] | None = None) -> argparse.Namespace:
         and (arguments.new_key or arguments.output != OUTPUT)
     ):
         parser.error("--new-key and --output apply only with --encrypt-to")
+    if (
+        arguments.command == "setup"
+        and (arguments.dns_zone_domain or arguments.dns_name or arguments.public_tls)
+        and not arguments.dns_zone
+    ):
+        parser.error("--dns-zone-domain, --dns-name and --public-tls require --dns-zone")
     return arguments
 
 
@@ -2555,6 +3034,11 @@ def main(argv: Iterable[str] | None = None) -> int:
             budget=None if arguments.no_budget else arguments.budget,
             alert_email=arguments.alert_email,
             dns_zone=arguments.dns_zone,
+            dns_zone_domain=arguments.dns_zone_domain,
+            dns_name=arguments.dns_name,
+            public_tls=arguments.public_tls,
+            provider_client_secret=arguments.provider_client_secret,
+            github_variable_dir=arguments.github_variable_dir,
             backup=arguments.backup,
             deployment=arguments.deployment,
             qualification=arguments.qualification,
