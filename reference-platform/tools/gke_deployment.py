@@ -4,7 +4,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""Deploy, back up, suspend, resume and remove the reference platform on GKE.
+"""Deploy, back up, suspend, resume, remove and roll out the reference platform on GKE.
 
 ``deploy`` runs in a project that ``gke_project.py setup`` prepared. It initializes the
 OpenTofu configuration in ``infrastructure/gke`` with the state bucket
@@ -24,10 +24,10 @@ prerequisites and values are unchanged asks nothing and reports no changes.
 With ``--backup``, the deployment has a backup plan of Backup for GKE, which takes
 scheduled backups of the namespaces ``heartwood-platform`` and ``heartwood-sessions``
 while the platform runs. The option is given on every run of such a deployment; a run
-that would delete the plan stops. A plan that an earlier removal kept is taken into the
-OpenTofu state, so a new cluster continues it. ``backup`` asks, stops the platform's
-writers, takes a backup under the plan, checks that it holds the Secrets and every volume,
-and starts the platform again.
+that would delete the plan stops. A plan that an earlier removal kept is imported into
+the OpenTofu state by the confirmed apply, so a new cluster continues it. ``backup``
+asks, stops the platform's writers, takes a backup under the plan, checks that it holds
+the Secrets and every volume, and starts the platform again.
 
 ``deploy --restore BACKUP`` restores a backup of the deployment's plan into a new cluster.
 It reads the backup and refuses one that failed or lacks Secrets, volumes or a namespace,
@@ -40,6 +40,55 @@ and names the projects that mount a dataset version, which sessions mount as the
 object store holds it.
 A run that was interrupted is given again with the same arguments; it never uninstalls
 the release. A later run leaves ``--restore`` out.
+
+The Kubernetes API's address accepts connections only from the ranges of
+``--control-plane-allowlist`` and from the cluster's nodes. The commands reach the API
+through the cluster's DNS-based endpoint, which authorizes each request with IAM.
+
+Before ``deploy`` changes a cluster with an installed release, with OpenTofu or its
+prerequisites, it takes the update hold, the ConfigMap ``heartwood-update-hold`` in
+``heartwood-platform``, with its drain off, renews it once OpenTofu changed the cluster,
+and keeps it until the release and the record of the deployed commit are in place. Before
+it upgrades the release, it switches the drain on and waits until the control service
+stopped every session gateway; a gateway in which work runs is not stopped, and after 30
+minutes the command fails without changing the release. It deletes the hold when it ends.
+A hold of another command stops the command, and ``suspend``, ``resume``, ``remove``
+and ``backup`` as well. ``backup`` takes the hold itself, with its drain off, while the
+platform's writers are stopped, ``remove`` through its final backup and the
+uninstallation, and ``resume`` while it starts writers that a backup left stopped.
+
+With ``--continuous-deployment``, ``deploy`` also installs the namespace
+``heartwood-deployment`` with the ServiceAccount of rollout Jobs, the rights with which
+the project's deployment function starts them, the admission policies that confine
+them to the published deployment image, and the ConfigMap ``heartwood-deployment`` with
+the deployed commit and a digest of what a rollout leaves as it is. Without the option it
+removes them.
+
+With ``--qualification``, ``deploy`` also binds ``cluster-admin`` to the service account
+``heartwood-qualification`` of the project, which ``gke_project.py setup
+--qualification`` creates for the GKE qualification workflow, in the ClusterRoleBinding
+``heartwood-qualification``. Without the option it removes that binding.
+
+With ``--provider-client-secret SECRET``, ``deploy`` reads the latest version of the secret
+SECRET in the project's Secret Manager before it asks, and, once the cluster exists and
+before it installs the chart, creates or replaces the Secret that
+``keycloak.identityProvider.clientSecretName`` of the chart values names in
+``heartwood-platform`` with that value under the key ``client-secret``, without one
+trailing newline. The value passes only through the standard output of gcloud and the
+standard input of kubectl. Without the option, a deployment whose values name such a
+Secret stops before it installs the chart when the cluster holds no Secret of that name
+with the key; with the option, one whose values name no identity provider stops before
+anything changes.
+
+``rollout`` runs in such a Job, from the deployment image of a published commit. It reads
+the commit's record of published images from ``HEARTWOOD_ROLLOUT_RECORD`` and the commit
+that the deployment function found deployed from ``HEARTWOOD_ROLLOUT_OVER``. It takes the
+update hold and refuses a cluster whose deployed commit is another one by then, whose
+prerequisites, GKE chart values or OpenTofu configuration differ from the commit's, or
+whose release runs images of another registry than the record's. It then waits for the
+gateways as ``deploy`` does and upgrades the release with the last release's values and
+the record's image pins and commit; a failed upgrade is rolled back. It records the
+commit and the outcome in the ConfigMap ``heartwood-deployment``.
 
 ``remove`` shows the project's resources with their cost and asks before it deletes
 anything. It then uninstalls the chart, deletes the platform's namespaces with their
@@ -65,29 +114,38 @@ zero to that bound when no node joins in time, waits until the platform is healt
 ``deploy`` does, and continues the schedule of a backup plan.
 
 Every command can be run again after an interruption and continue from the state they
-find. They run ``tofu``, ``gcloud``, ``kubectl``, ``helm`` and ``bash`` with the
-environment unchanged, so these use the credentials that it selects: a signed-in account,
-service account impersonation, or short-lived access tokens in
-``CLOUDSDK_AUTH_ACCESS_TOKEN`` and ``GOOGLE_OAUTH_ACCESS_TOKEN``. They use the kubeconfig
-that ``KUBECONFIG`` selects.
+find. The commands other than ``rollout`` run ``tofu``, ``gcloud``, ``kubectl``, ``helm``
+and ``bash`` with the environment unchanged, so these use the credentials that it
+selects: a signed-in account, service account impersonation, or short-lived access tokens
+in ``CLOUDSDK_AUTH_ACCESS_TOKEN`` and ``GOOGLE_OAUTH_ACCESS_TOKEN``. They use the
+kubeconfig that ``KUBECONFIG`` selects. ``rollout`` runs ``kubectl`` and ``helm`` as the
+ServiceAccount of its pod.
 
 Usage: gke_deployment.py deploy --project ID --images VALUES [--values FILE]...
            [--dns-zone ZONE --dns-name NAME [--staging-certificate]]
+           [--control-plane-allowlist CIDR]... [--continuous-deployment] [--qualification]
            [--backup [--backup-schedule CRON] [--backup-retain-days DAYS]
-           [--restore BACKUP]] [--state-prefix PREFIX] [--yes]
+           [--restore BACKUP]] [--provider-client-secret SECRET]
+           [--state-prefix PREFIX] [--yes]
        gke_deployment.py backup --project ID [--state-prefix PREFIX] [--yes]
        gke_deployment.py remove --project ID [--keep-backups | --delete-backups]
            [--state-prefix PREFIX] [--yes]
        gke_deployment.py suspend --project ID [--state-prefix PREFIX] [--yes]
        gke_deployment.py resume --project ID [--state-prefix PREFIX] [--yes]
+       gke_deployment.py rollout
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
+import io
+import ipaddress
 import json
+import os
 import re
+import signal
 import socket
 import ssl
 import subprocess
@@ -95,17 +153,21 @@ import sys
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
 import platform_backup
+import publish_images
 from gke_backup import BackupService, cluster_minor, unusable, version_refusal
 from gke_project import (
     BACKUP_NAMESPACE_PER_MONTH,
     BACKUP_STORAGE_PER_GB_MONTH,
+    CLUSTER,
+    DEPLOYMENT_FUNCTION,
     HOURS_PER_MONTH,
+    QUALIFICATION,
     REGION,
     Api,
     Gcloud,
@@ -139,12 +201,14 @@ RELEASE_CHANNEL = "REGULAR"
 # checks, 10 seconds apart, for the restored claims to be bound after each.
 RESTORE_ATTEMPTS = 3
 RESTORE_CHECKS = 12
+# The key of the identity provider's client secret in the operator's Secret, and the field
+# manager with which a deployment writes it.
+CLIENT_SECRET_KEY = "client-secret"
+FIELD_MANAGER = "heartwood-gke-deployment"
 DATA_PLANE = "envoy-gateway-system"
 DATA_PLANE_SERVICE = "heartwood-sessions-gateway"
 CERTIFICATE = "heartwood-public"
 CERTIFICATE_SECRET = "heartwood-public-tls"
-# The cluster name of the OpenTofu configuration, used when its state has no outputs.
-CLUSTER = "heartwood-reference"
 # The boot disk that GKE gives a node when the node pool sets none.
 BOOT_DISK_GB = 100
 BOOT_DISK_TYPE = "pd-balanced"
@@ -154,9 +218,73 @@ PLATFORM_NAMESPACES = re.compile(r"heartwood-platform|heartwood-sessions|hw-s-.+
 # The checks, 10 seconds apart, for a ready node after a resumption, before and after the
 # instance groups are resized.
 NODE_WAIT_ATTEMPTS = 36
+# The update hold, which the control service reads: while it is in force, the service
+# launches no session and stops each gateway that drains for the update.
+HOLD = "heartwood-update-hold"
+# How long a hold lasts when the deployment that took it does not delete it: the wait
+# for the gateways, the rollback of a pending release, the upgrade with its own rollback
+# and the health checks fit into it. A deployment renews it once OpenTofu changed the
+# cluster. A rollout Job may run as long.
+HOLD_LIFETIME = timedelta(hours=2)
+# The checks, 10 seconds apart, for the gateways to stop before the release changes.
+DRAIN_ATTEMPTS = 180
+GATEWAY_PODS = "heartwood.platform/role=hosted-gateway"
+CONTROL_SERVICE = "heartwood-control"
+# The namespace of rollout Jobs, their ServiceAccount, the fixed name of the Job, and
+# the ConfigMap with the deployed commit, which the deployment function reads.
+DEPLOYMENT_NAMESPACE = "heartwood-deployment"
+DEPLOYER = "heartwood-deployer"
+ROLLOUT_JOB = "heartwood-rollout"
+MARKER = "heartwood-deployment"
+ROLLOUT_RECORD = "HEARTWOOD_ROLLOUT_RECORD"
+ROLLOUT_OVER = "HEARTWOOD_ROLLOUT_OVER"
+# Statuses of a release that no upgrade continues: the first installation is the operator's.
+_NOT_INSTALLED = ("", "pending-install", "uninstalling", "uninstalled")
+_SERVICES_REPOSITORY = "/heartwood-platform-services"
+_REPOSITORY = re.compile(r"[a-z0-9]+([.-][a-z0-9]+)*(:[0-9]+)?(/[a-z0-9]+([._-][a-z0-9]+)*)+")
+_COMMIT = re.compile(r"[0-9a-f]{40}")
 _STATE_PREFIX = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,200}")
 _DNS_ZONE = re.compile(r"[a-z]([a-z0-9-]{0,61}[a-z0-9])?")
+_SECRET_ID = re.compile(r"[A-Za-z0-9_-]{1,255}")
 _DNS_NAME = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?([.][a-z0-9]([a-z0-9-]*[a-z0-9])?)+")
+
+
+class RolloutRefusedError(SetupError):
+    """A rollout that was refused for a reason which the deployment function may report."""
+
+
+def cluster_fingerprint() -> str:
+    """Return the digest of what a rollout of the chart leaves as it is.
+
+    It covers the prerequisite scripts with their pinned sources, the GKE values of the
+    chart and the OpenTofu configuration. ``deploy`` records it, and ``rollout`` upgrades
+    only a cluster whose record equals the digest of its own commit.
+    """
+    digest = hashlib.sha256()
+    sources = [
+        CLUSTER_SCRIPTS / "prerequisites.sh",
+        CLUSTER_SCRIPTS / "install-prerequisites.sh",
+        CHART / "values-gke.yaml",
+        *sorted(INFRASTRUCTURE.glob("*.tf")),
+    ]
+    for path in sources:
+        digest.update(str(path.relative_to(ROOT)).encode() + b"\0")
+        digest.update(path.read_bytes() + b"\0")
+    return f"sha256:{digest.hexdigest()}"
+
+
+def _keeps_cluster(plan: dict[str, Any]) -> bool:
+    """Return whether an OpenTofu plan keeps the cluster, neither creating nor replacing it."""
+    return not any(
+        "create" in (change.get("change") or {}).get("actions", [])
+        for change in plan.get("resource_changes", [])
+        if change.get("type") == "google_container_cluster"
+    )
+
+
+def _terminated(*_: object) -> None:
+    """End a rollout whose pod Kubernetes terminates, through its cleanup."""
+    raise SystemExit(143)
 
 
 def _groups(pool: dict[str, Any]) -> list[tuple[str, str]]:
@@ -182,6 +310,10 @@ def stream_command(arguments: list[str]) -> Result:
         return Result(process.wait(), "", "")
     except KeyboardInterrupt:
         process.wait()
+        raise
+    except SystemExit:
+        # A rollout that Kubernetes terminates stops its command and ends.
+        process.terminate()
         raise
 
 
@@ -248,6 +380,18 @@ def _mounted_datasets(rendered: str) -> dict[str, str]:
     }
 
 
+def _client_secret_name(rendered: str) -> str:
+    """Return the Secret with the identity provider's client secret that Keycloak mounts.
+
+    The rendered chart names it in the vault volume of the Keycloak pod, which it has only
+    with an identity provider; without one, the name is empty.
+    """
+    found = re.search(
+        r'^ *- name: vault\n *secret:\n *secretName: "?([a-z0-9.-]+)"?$', rendered, re.MULTILINE
+    )
+    return found[1] if found else ""
+
+
 @dataclass(frozen=True)
 class Options:
     """The command line of one run."""
@@ -272,6 +416,18 @@ class Options:
     # What a removal does with the backups of the plan.
     keep_backups: bool = False
     delete_backups: bool = False
+    # The address ranges from which the Kubernetes API's address accepts connections.
+    control_plane_allowlist: tuple[str, ...] = ()
+    # Install what the project's deployment function needs to start rollouts.
+    continuous_deployment: bool = False
+    # Let the project's GKE qualification identity administer the cluster.
+    qualification: bool = False
+    # The secret in the project's Secret Manager with the identity provider's client secret.
+    provider_client_secret: str = ""
+    # The text of the record of published images that a rollout installs, and the
+    # deployed commit with which the deployment function compared the record's.
+    record: str = ""
+    over: str = ""
 
 
 @dataclass
@@ -281,6 +437,8 @@ class Deployment:
     options: Options
     run: Runner
     stream: Runner
+    # Runs a command with a text on its standard input and captures its output.
+    feed: Callable[[list[str], str], Result] = run_command
     ask: Callable[[str], str | None] = ask_input
     out: Callable[[str], None] = print
     sleep: Callable[[float], None] = time.sleep
@@ -317,12 +475,13 @@ class Deployment:
     def _tofu(self, *arguments: str) -> list[str]:
         return ["tofu", f"-chdir={INFRASTRUCTURE}", *arguments]
 
-    def _variables(self, kubernetes_version: str = "") -> list[str]:
+    def _variables(self, kubernetes_version: str = "", kept_plan: str = "") -> list[str]:
         options = self.options
         variables = {
             "project_id": options.project,
             "dns_zone": options.dns_zone,
             "dns_name": options.dns_name,
+            "control_plane_allowlist": json.dumps(list(options.control_plane_allowlist)),
         }
         if options.backup:
             variables["backup_enabled"] = "true"
@@ -332,11 +491,32 @@ class Deployment:
             variables["backup_retain_days"] = str(options.backup_retain_days)
         if kubernetes_version:
             variables["kubernetes_version"] = kubernetes_version
+        if kept_plan:
+            variables["kept_backup_plan"] = kept_plan
         return [item for name, value in variables.items() for item in ("-var", f"{name}={value}")]
 
-    def _cluster_kubectl(self, context: str) -> platform_backup.Kubectl:
+    def _cluster_kubectl(self, context: str | None) -> platform_backup.Kubectl:
         """Return kubectl for the cluster, as the stop and start of the writers call it."""
         return lambda *arguments: self._captured(*self._kubectl(context, *arguments))
+
+    def _start_writers(self, context: str | None) -> None:
+        """Start writers that an interrupted backup left stopped, and wait for each.
+
+        The control service, which alone stops gateways, is ready before a drain counts
+        them.
+        """
+        kubectl = self._cluster_kubectl(context)
+        for kind, name in platform_backup.start_writers(kubectl):
+            self._streamed(
+                *self._kubectl(
+                    context,
+                    f"--namespace={NAMESPACE}",
+                    "rollout",
+                    "status",
+                    f"{kind}/{name}",
+                    "--timeout=600s",
+                )
+            )
 
     def _show_cost(self, found: Inventory | None = None) -> None:
         assert self.api is not None
@@ -346,11 +526,14 @@ class Deployment:
         assert self.api is not None
         return inventory(self.options.project, self.gcloud, self.api)
 
-    def _kubectl(self, context: str, *arguments: str) -> list[str]:
-        return ["kubectl", "--context", context, *arguments]
+    # Without a context, kubectl and Helm use the ServiceAccount of the pod they run in.
 
-    def _helm(self, context: str, *arguments: str) -> list[str]:
-        return ["helm", "--kube-context", context, *arguments, "--namespace", NAMESPACE]
+    def _kubectl(self, context: str | None, *arguments: str) -> list[str]:
+        return ["kubectl", *(["--context", context] if context else []), *arguments]
+
+    def _helm(self, context: str | None, *arguments: str) -> list[str]:
+        selected = ["--kube-context", context] if context else []
+        return ["helm", *selected, *arguments, "--namespace", NAMESPACE]
 
     def _confirm(self, question: str) -> int | None:
         """Return None to continue, or the exit status after a declined question."""
@@ -372,21 +555,51 @@ class Deployment:
         )
 
     def outputs(self) -> dict[str, Any]:
-        """Return the outputs of the OpenTofu state, empty when it has none."""
-        found = json.loads(self._captured(*self._tofu("output", "-json")) or "{}")
-        return {name: entry.get("value") for name, entry in found.items()}
+        """Return the outputs of the OpenTofu state that have a value, empty when it has none.
 
-    def credentials(self, outputs: dict[str, Any]) -> str:
-        """Fetch the cluster's credentials into the kubeconfig and return its context."""
+        A state that holds only the backup plan, with the cluster gone, lists every output
+        with the value null, so an output that is present has a value.
+        """
+        found = json.loads(self._captured(*self._tofu("output", "-json")) or "{}")
+        return {
+            name: entry["value"] for name, entry in found.items() if entry.get("value") is not None
+        }
+
+    def credentials(self, outputs: dict[str, Any], restore: bool = False) -> str:
+        """Fetch the cluster's credentials into the kubeconfig and return its context.
+
+        The kubeconfig names the cluster's DNS-based endpoint, which authorizes each
+        request with IAM, so the commands need no address in the control plane allowlist.
+        A change outside OpenTofu can stop that endpoint from accepting traffic from
+        outside Google Cloud. With `restore`, which a confirmed deployment passes, the
+        endpoint is turned on again as the configuration sets it; otherwise the command
+        stops and names the fix without changing the cluster.
+        """
         name, location = outputs["cluster_name"], outputs["cluster_location"]
-        self.gcloud.output(
-            "container",
-            "clusters",
-            "get-credentials",
-            name,
-            f"--location={location}",
-            f"--project={self.options.project}",
-        )
+        cluster = [name, f"--location={location}", f"--project={self.options.project}"]
+        fetch = ["container", "clusters", "get-credentials", *cluster, "--dns-endpoint"]
+        result = self.gcloud.call(*fetch)
+        if result.returncode != 0 and "allowExternalTraffic is disabled" in result.stderr:
+            if not restore:
+                raise SetupError(
+                    f"The DNS-based endpoint of the cluster {name} refuses traffic from outside "
+                    "Google Cloud. Turn it on again with gcloud container clusters update "
+                    f"{' '.join(cluster)} --enable-dns-access. A confirmed deployment that "
+                    "changes the infrastructure also turns it on again."
+                )
+            # The apply turns the endpoint on again, but the run needs it before the
+            # apply, so it restores the setting first.
+            self.out(
+                f"The DNS-based endpoint of the cluster {name} refuses traffic from outside "
+                "Google Cloud; turning it back on as the configuration sets it (a few minutes)."
+            )
+            self.gcloud.output("container", "clusters", "update", *cluster, "--enable-dns-access")
+            self.out(f"The DNS-based endpoint of the cluster {name} accepts traffic again.")
+            result = self.gcloud.call(*fetch)
+        if result.returncode != 0:
+            raise SetupError(
+                f"gcloud container clusters get-credentials failed: {result.stderr.strip()}"
+            )
         return f"gke_{self.options.project}_{location}_{name}"
 
     # Deploy.
@@ -494,15 +707,40 @@ class Deployment:
             estimate([], extra_instances, extra_disks, [], []),
         )
 
-    def _release(self, context: str) -> dict[str, Any] | None:
+    def _release(self, context: str | None) -> dict[str, Any] | None:
+        """Return the last revision of the release, or None when it is not installed.
+
+        Any other failure of Helm stops the run, so no step that holds an installed release
+        runs without its hold.
+        """
         result = self.run(self._helm(context, "history", RELEASE, "--max=1", "--output=json"))
         if result.returncode != 0:
-            return None
+            if "release: not found" in result.stderr:
+                return None
+            raise SetupError(f"helm history {RELEASE} failed: {result.stderr.strip()}")
         history = json.loads(result.stdout or "[]")
         return history[-1] if history else None
 
-    def _recover(self, context: str, release: dict[str, Any] | None) -> None:
+    def _deployed_revision(self, context: str | None) -> dict[str, Any] | None:
+        """Return the last revision of the release that Helm deployed, or None without one.
+
+        An upgrade that was interrupted or failed leaves a later revision, pending or
+        failed, whose values name a commit that Helm did not deploy.
+        """
+        history = json.loads(
+            self._captured(*self._helm(context, "history", RELEASE, "--output=json")) or "[]"
+        )
+        return next(
+            (entry for entry in reversed(history) if entry.get("status") == "deployed"), None
+        )
+
+    def _recover(self, context: str | None, release: dict[str, Any] | None) -> None:
         """Finish a release operation that an interrupted run left pending.
+
+        A pending upgrade or rollback is rolled back to the last revision that Helm
+        deployed. The revision before the last one, which Helm takes by default, is the
+        failed upgrade itself after an upgrade whose own rollback was interrupted. Helm's
+        default applies to a release without a deployed revision.
 
         A restoring run never uninstalls or rolls back: an uninstallation would delete the
         restored Secrets and the namespace of the gateways with the restored home volumes.
@@ -535,8 +773,13 @@ class Deployment:
             self.out(f"The release is {status}; it is uninstalled before it is installed again.")
             self._streamed(*self._helm(context, "uninstall", RELEASE, "--wait", "--timeout=15m"))
         elif status in ("pending-upgrade", "pending-rollback"):
-            self.out(f"The release is {status}; it is rolled back to its last revision.")
-            self._streamed(*self._helm(context, "rollback", RELEASE, "--wait", "--timeout=20m"))
+            deployed = self._deployed_revision(context)
+            target = [] if deployed is None else [str(deployed["revision"])]
+            to = "its last deployed revision" if deployed else "the revision before"
+            self.out(f"The release is {status}; it is rolled back to {to}.")
+            self._streamed(
+                *self._helm(context, "rollback", RELEASE, *target, "--wait", "--timeout=20m")
+            )
 
     def _fingerprint(self, files: list[Path], generated: Path) -> str:
         """Return the digest of everything a deployment installs into the cluster.
@@ -659,15 +902,8 @@ class Deployment:
                 return
         raise SetupError(f"The load balancer did not receive the address {address}")
 
-    def _check_health(self, context: str, address: str) -> None:
-        """Wait until the platform is healthy and answers at the reserved address.
-
-        Health: the platform's deployments and stateful sets, the certificate that the
-        Gateway's listeners present, and the Gateway with its load balancer at the
-        reserved address. Writers that an interrupted backup left stopped are started
-        first, because a workload without replicas counts as available.
-        """
-        platform_backup.start_writers(self._cluster_kubectl(context))
+    def _check_workloads(self, context: str | None) -> None:
+        """Wait until the platform's deployments, stateful sets and Gateway are ready."""
         self._streamed(
             *self._kubectl(
                 context,
@@ -698,6 +934,25 @@ class Deployment:
                     "--timeout=600s",
                 )
             )
+        self._streamed(
+            *self._kubectl(
+                context,
+                f"--namespace={NAMESPACE}",
+                "wait",
+                "--for=condition=Programmed",
+                f"gateway/{GATEWAY}",
+                "--timeout=600s",
+            )
+        )
+
+    def _check_health(self, context: str, address: str) -> None:
+        """Wait until the platform is healthy and answers at the reserved address.
+
+        Health: the platform's deployments and stateful sets, the certificate that the
+        Gateway's listeners present, and the Gateway with its load balancer at the
+        reserved address. A workload without replicas counts as available, so the commands
+        start writers that an interrupted backup left stopped before, under their hold.
+        """
         if self.options.dns_name:
             self._streamed(
                 *self._kubectl(
@@ -709,18 +964,811 @@ class Deployment:
                     "--timeout=900s",
                 )
             )
-        self._streamed(
+        self._check_workloads(context)
+        self._wait_for_address(context, address)
+        self._check_tls(context, address)
+
+    # The update hold.
+
+    def _apply(
+        self, context: str | None, verb: str, document: dict[str, Any], work: Path
+    ) -> Result:
+        """Write a manifest and run kubectl create, replace, apply or delete with it."""
+        manifest = work / f"{verb}-{document['metadata'].get('name', 'objects')}.json"
+        manifest.write_text(json.dumps(document))
+        extra = ["--ignore-not-found", "--wait=false"] if verb == "delete" else []
+        return self.run(self._kubectl(context, verb, f"--filename={manifest}", *extra))
+
+    def _config_map(self, context: str | None, namespace: str, name: str) -> dict[str, Any] | None:
+        """Return a ConfigMap, or None when it does not exist."""
+        found = self._captured(
+            *self._kubectl(
+                context,
+                f"--namespace={namespace}",
+                "get",
+                "configmap",
+                name,
+                "--ignore-not-found",
+                "--output=json",
+            )
+        )
+        document: dict[str, Any] | None = json.loads(found) if found.strip() else None
+        return document
+
+    def _expired_hold(self, context: str | None) -> dict[str, Any] | None:
+        """Return a hold that expired, or None without a hold; a hold in force stops the run."""
+        existing = self._config_map(context, NAMESPACE, HOLD)
+        if existing is None:
+            return None
+        data = existing.get("data") or {}
+        until = "it is deleted"
+        try:
+            expires = datetime.fromisoformat(data["expires_at"])
+            expired = expires <= self.now()
+            until = expires.isoformat(timespec="seconds")
+        except (KeyError, TypeError, ValueError):
+            # A hold without a readable expiry is in force for the control service too.
+            expired = False
+        if not expired:
+            raise RolloutRefusedError(
+                f"Another command ({data.get('holder', 'unnamed')}) holds the platform "
+                f"until {until}. When that command has ended, delete the "
+                f"ConfigMap {HOLD} in {NAMESPACE} and run the command again."
+            )
+        return existing
+
+    def _take_hold(self, context: str | None, holder: str, work: Path) -> str:
+        """Take the update hold and return the holder that releases it.
+
+        The hold names ``drain: "false"``, so the control service refuses launches and
+        stops no gateway until _drain switches the drain on. The creation fails when a
+        hold exists, so two commands never hold at once. A hold that expired is
+        replaced at the version that was read, so only one of two commands that find
+        it takes it.
+        """
+        now = self.now()
+        holder = f"{holder}, started {now.isoformat(timespec='seconds')}"
+        hold: dict[str, Any] = {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": HOLD, "namespace": NAMESPACE},
+            "data": {
+                "holder": holder,
+                "expires_at": (now + HOLD_LIFETIME).isoformat(),
+                "drain": "false",
+            },
+        }
+        existing = self._expired_hold(context)
+        verb = "create"
+        if existing is not None:
+            hold["metadata"]["resourceVersion"] = existing["metadata"]["resourceVersion"]
+            verb = "replace"
+        result = self._apply(context, verb, hold, work)
+        if result.returncode != 0:
+            raise RolloutRefusedError(
+                f"The update hold could not be taken; another command may hold it: "
+                f"{result.stderr.strip()}"
+            )
+        self.out(f"Took the update hold {HOLD}; the control service launches no session.")
+        return holder
+
+    def _release_hold(self, context: str | None, holder: str, work: Path) -> None:
+        """Delete the update hold of this run; a failure leaves it to its expiry.
+
+        The deletion names the version of the hold that was read, so a hold that another
+        command took after this one's expired stays.
+        """
+        try:
+            existing = self._config_map(context, NAMESPACE, HOLD)
+            if existing is None or (existing.get("data") or {}).get("holder") != holder:
+                return
+            options = work / "release-hold.json"
+            options.write_text(
+                json.dumps(
+                    {
+                        "apiVersion": "v1",
+                        "kind": "DeleteOptions",
+                        "preconditions": {
+                            "resourceVersion": existing["metadata"]["resourceVersion"]
+                        },
+                    }
+                )
+            )
+            self._captured(
+                *self._kubectl(
+                    context,
+                    "delete",
+                    f"--raw=/api/v1/namespaces/{NAMESPACE}/configmaps/{HOLD}",
+                    f"--filename={options}",
+                )
+            )
+            self.out(f"Released the update hold {HOLD}.")
+        except (SetupError, ValueError, KeyError) as error:
+            self.out(
+                f"The update hold {HOLD} could not be released and ends "
+                f"{int(HOLD_LIFETIME.total_seconds()) // 60} minutes after it was taken: {error}"
+            )
+
+    def _hold_release(self, context: str, work: Path, command: str = "deploy") -> str | None:
+        """Take the update hold of a cluster with an installed release and return its holder.
+
+        A cluster without an installed release has no gateway and no rollout, so the run
+        only stops when a hold is in force there, and returns None.
+        """
+        if (self._release(context) or {}).get("status", "") in _NOT_INSTALLED:
+            self._expired_hold(context)
+            return None
+        return self._take_hold(context, command, work)
+
+    def _change_hold(
+        self, context: str | None, holder: str, data: dict[str, str], work: Path
+    ) -> str | None:
+        """Write keys of this run's hold at the version that was read.
+
+        Returns None, or the reason why the hold was not changed: it is gone, another
+        command took it, or it changed after it was read.
+        """
+        existing = self._config_map(context, NAMESPACE, HOLD)
+        if existing is None or (existing.get("data") or {}).get("holder") != holder:
+            return "it is gone"
+        changed = {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {
+                "name": HOLD,
+                "namespace": NAMESPACE,
+                "resourceVersion": existing["metadata"]["resourceVersion"],
+            },
+            "data": {**existing["data"], **data},
+        }
+        replaced = self._apply(context, "replace", changed, work)
+        if replaced.returncode != 0:
+            return replaced.stderr.strip() or "kubectl replace failed"
+        return None
+
+    def _renew_hold(self, context: str, holder: str, work: Path) -> None:
+        """Let this run's hold last its whole lifetime from now on.
+
+        OpenTofu can take long to change the cluster. A hold that is gone or changed stops
+        the run before the prerequisites or the release change.
+        """
+        expires = (self.now() + HOLD_LIFETIME).isoformat()
+        if reason := self._change_hold(context, holder, {"expires_at": expires}, work):
+            raise RolloutRefusedError(
+                f"The update hold {HOLD} of this deployment could not be renewed after "
+                f"OpenTofu changed the cluster: {reason}; the release was not changed."
+            )
+
+    def _drain(self, context: str | None, holder: str, work: Path) -> None:
+        """Switch the drain of this run's hold on and wait until no session gateway runs.
+
+        The hold is replaced at the version that was read, so the drain applies only to
+        the hold of this run. The first check follows a pause, so a launch that began
+        before the hold has created its pod. The gateways are counted in every namespace,
+        because the chart value sessions.namespace names theirs. A gateway in which work runs is not
+        stopped; when one is left after DRAIN_ATTEMPTS checks, the command fails before
+        the release changes. It fails at once when gateways run and the control service,
+        which alone stops them, has no ready replica.
+        """
+        if reason := self._change_hold(context, holder, {"drain": "true"}, work):
+            raise RolloutRefusedError(
+                f"The drain of the update hold {HOLD} could not be switched on: {reason}; "
+                "the release was not changed."
+            )
+        self.out(
+            "Waiting until the control service stopped every session gateway; a gateway in "
+            "which a command, an agent turn or a transfer runs keeps running until it ended."
+        )
+        names: list[str] = []
+        for attempt in range(DRAIN_ATTEMPTS):
+            self.sleep(10)
+            names = self._captured(
+                *self._kubectl(
+                    context,
+                    "get",
+                    "pods",
+                    "--all-namespaces",
+                    f"--selector={GATEWAY_PODS}",
+                    "--output=jsonpath={.items[*].metadata.name}",
+                )
+            ).split()
+            if not names:
+                return
+            if attempt == 0 and not self._control_ready(context):
+                self._name_gateways(names)
+                raise RolloutRefusedError(
+                    f"The control service has no ready replica, so nothing stops the "
+                    f"{len(names)} session gateway(s) that run; the release was not changed. "
+                    f"Delete the pods with the label {GATEWAY_PODS}, which ends the work in "
+                    "them, and deploy again."
+                )
+        self._name_gateways(names)
+        raise RolloutRefusedError(
+            f"{len(names)} session gateway(s) still ran work after "
+            f"{DRAIN_ATTEMPTS * 10 // 60} minutes; the release was not changed."
+        )
+
+    def _name_gateways(self, names: list[str]) -> None:
+        """Name the gateway pods that kept the release from changing, in the log alone.
+
+        The refusal, which a rollout records for the deployment function, gives only
+        their number, because the names identify sessions.
+        """
+        self.out(f"Session gateway pods that kept the release from changing: {', '.join(names)}")
+
+    def _control_ready(self, context: str | None) -> bool:
+        ready = self._captured(
             *self._kubectl(
                 context,
                 f"--namespace={NAMESPACE}",
-                "wait",
-                "--for=condition=Programmed",
-                f"gateway/{GATEWAY}",
-                "--timeout=600s",
+                "get",
+                "statefulset",
+                CONTROL_SERVICE,
+                "--ignore-not-found",
+                "--output=jsonpath={.status.readyReplicas}",
+            )
+        ).strip()
+        return ready.isdigit() and int(ready) > 0
+
+    # Continuous deployment.
+
+    def deployment_objects(self, repository: str) -> list[dict[str, Any]]:
+        """Return what the project's deployment function needs to start rollouts.
+
+        The function's service account may create the Job heartwood-rollout and read it,
+        delete it and read the ConfigMap with the deployed commit, in this namespace only.
+        The Job's ServiceAccount administers the cluster, so two admission policies admit
+        in the namespace only that Job and only pods that run as that ServiceAccount, with
+        one container of the deployment image ``repository`` by digest that runs the
+        image's own command, without a lifecycle hook or a probe, with no variable but the
+        rollout's two by value, and with no volume but empty directories and the token
+        volume that Kubernetes adds. A third policy refuses every command in, attachment to,
+        port forward of and proxied request to a pod in the namespace, which would reach a
+        process that holds the pod's token.
+        """
+        function = f"{DEPLOYMENT_FUNCTION}@{self.options.project}.iam.gserviceaccount.com"
+        labels = {"app.kubernetes.io/name": "heartwood-deployment"}
+
+        def metadata(name: str, *, namespaced: bool = True) -> dict[str, Any]:
+            scope = {"namespace": DEPLOYMENT_NAMESPACE} if namespaced else {}
+            return {"name": name, **scope, "labels": labels}
+
+        prefix = f"{repository}@sha256:"
+        # The deployment image by digest, with nothing that runs another command in it:
+        # no command or arguments of its own, no lifecycle hook and no probe.
+        container = (
+            f"c.image.startsWith('{prefix}') && "
+            f"c.image.substring({len(prefix)}).matches('^[0-9a-f]{{64}}$') && "
+            "!has(c.command) && !has(c.args) && !has(c.lifecycle) && "
+            "!has(c.livenessProbe) && !has(c.readinessProbe) && !has(c.startupProbe)"
+        )
+        # The volume that Kubernetes adds to a pod for the token of its ServiceAccount, with
+        # the token, the cluster's CA certificate and the pod's namespace.
+        token = (
+            "v.name.startsWith('kube-api-access-') && has(v.projected) && "
+            "v.projected.sources.all(s, has(s.serviceAccountToken) ? "
+            "!has(s.serviceAccountToken.audience) : has(s.configMap) ? "
+            "s.configMap.name == 'kube-root-ca.crt' : has(s.downwardAPI) && "
+            "s.downwardAPI.items.all(i, has(i.fieldRef) && "
+            "i.fieldRef.fieldPath == 'metadata.namespace'))"
+        )
+
+        def pod_rules(pod: str) -> list[tuple[str, str]]:
+            """Return the rules for the pod specification at the expression ``pod``."""
+            return [
+                (
+                    f"{pod}.?serviceAccountName.orValue('') == '{DEPLOYER}'",
+                    f"A pod in this namespace runs as the ServiceAccount {DEPLOYER}.",
+                ),
+                (
+                    f"size({pod}.containers) == 1 && !has({pod}.initContainers) && "
+                    f"!has({pod}.ephemeralContainers) && {pod}.containers.all(c, {container})",
+                    "A pod in this namespace has one container, of the deployment image by "
+                    "digest, which runs the image's own command without a hook or a probe, "
+                    "and no init or ephemeral container.",
+                ),
+                (
+                    f"{pod}.containers.all(c, !has(c.envFrom) && (!has(c.env) || c.env.all(e, "
+                    f"e.name in ['{ROLLOUT_RECORD}', '{ROLLOUT_OVER}'] && !has(e.valueFrom))))",
+                    f"The container takes only the variables {ROLLOUT_RECORD} and "
+                    f"{ROLLOUT_OVER}, by value.",
+                ),
+                (
+                    f"!has({pod}.volumes) || {pod}.volumes.all(v, has(v.emptyDir) || {token})",
+                    "A pod in this namespace mounts only empty directories and the token "
+                    "volume of its ServiceAccount.",
+                ),
+            ]
+
+        job_rules = [
+            (
+                f"object.metadata.name == '{ROLLOUT_JOB}'",
+                f"Only the Job {ROLLOUT_JOB} runs in this namespace.",
+            ),
+            *pod_rules("object.spec.template.spec"),
+        ]
+
+        def policy(
+            name: str,
+            group: str,
+            resources: list[str],
+            rules: list[tuple[str, str]],
+            operations: tuple[str, ...] = ("CREATE", "UPDATE"),
+        ) -> list[dict[str, Any]]:
+            api = "admissionregistration.k8s.io/v1"
+            return [
+                {
+                    "apiVersion": api,
+                    "kind": "ValidatingAdmissionPolicy",
+                    "metadata": metadata(name, namespaced=False),
+                    "spec": {
+                        "failurePolicy": "Fail",
+                        "matchConstraints": {
+                            "resourceRules": [
+                                {
+                                    "apiGroups": [group],
+                                    "apiVersions": ["*"],
+                                    "operations": list(operations),
+                                    "resources": resources,
+                                }
+                            ]
+                        },
+                        "validations": [
+                            {"expression": expression, "message": message}
+                            for expression, message in rules
+                        ],
+                    },
+                },
+                {
+                    "apiVersion": api,
+                    "kind": "ValidatingAdmissionPolicyBinding",
+                    "metadata": metadata(name, namespaced=False),
+                    "spec": {
+                        "policyName": name,
+                        "validationActions": ["Deny"],
+                        "matchResources": {
+                            "namespaceSelector": {
+                                "matchLabels": {"kubernetes.io/metadata.name": DEPLOYMENT_NAMESPACE}
+                            }
+                        },
+                    },
+                },
+            ]
+
+        rbac = "rbac.authorization.k8s.io"
+        return [
+            {
+                "apiVersion": "v1",
+                "kind": "Namespace",
+                "metadata": {
+                    "name": DEPLOYMENT_NAMESPACE,
+                    "labels": {**labels, "pod-security.kubernetes.io/enforce": "restricted"},
+                },
+            },
+            {
+                "apiVersion": "v1",
+                "kind": "ServiceAccount",
+                "metadata": metadata(DEPLOYER),
+            },
+            # The rollout upgrades the chart, which holds cluster-wide roles and policies.
+            {
+                "apiVersion": f"{rbac}/v1",
+                "kind": "ClusterRoleBinding",
+                "metadata": metadata(DEPLOYER, namespaced=False),
+                "roleRef": {"apiGroup": rbac, "kind": "ClusterRole", "name": "cluster-admin"},
+                "subjects": [
+                    {
+                        "kind": "ServiceAccount",
+                        "name": DEPLOYER,
+                        "namespace": DEPLOYMENT_NAMESPACE,
+                    }
+                ],
+            },
+            {
+                "apiVersion": f"{rbac}/v1",
+                "kind": "Role",
+                "metadata": metadata(DEPLOYMENT_FUNCTION),
+                "rules": [
+                    # A creation cannot be limited to a name; the admission policy does that.
+                    {"apiGroups": ["batch"], "resources": ["jobs"], "verbs": ["create"]},
+                    {
+                        "apiGroups": ["batch"],
+                        "resources": ["jobs"],
+                        "resourceNames": [ROLLOUT_JOB],
+                        "verbs": ["get", "delete"],
+                    },
+                    {
+                        "apiGroups": [""],
+                        "resources": ["configmaps"],
+                        "resourceNames": [MARKER],
+                        "verbs": ["get"],
+                    },
+                ],
+            },
+            {
+                "apiVersion": f"{rbac}/v1",
+                "kind": "RoleBinding",
+                "metadata": metadata(DEPLOYMENT_FUNCTION),
+                "roleRef": {"apiGroup": rbac, "kind": "Role", "name": DEPLOYMENT_FUNCTION},
+                # GKE names a service account that IAM authenticated by its email.
+                "subjects": [{"apiGroup": rbac, "kind": "User", "name": function}],
+            },
+            *policy("heartwood-rollout-jobs", "batch", ["jobs"], job_rules),
+            *policy(
+                "heartwood-rollout-pods",
+                "",
+                ["pods", "pods/ephemeralcontainers"],
+                pod_rules("object.spec"),
+            ),
+            # The pod of a rollout holds the token of a cluster administrator.
+            *policy(
+                "heartwood-rollout-connections",
+                "",
+                ["pods/exec", "pods/attach", "pods/portforward", "pods/proxy"],
+                [
+                    (
+                        "false",
+                        "No command runs in, no client attaches to, no port is forwarded from "
+                        "and no request is proxied to a pod in this namespace.",
+                    )
+                ],
+                operations=("CONNECT",),
+            ),
+        ]
+
+    def _marker(self, context: str | None) -> dict[str, str] | None:
+        """Return the record of the deployed commit, or None when the cluster has none."""
+        found = self._config_map(context, DEPLOYMENT_NAMESPACE, MARKER)
+        if found is None:
+            return None
+        data: dict[str, str] = found.get("data") or {}
+        return data
+
+    def _write_marker(self, context: str | None, data: dict[str, str], work: Path) -> None:
+        document = {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": MARKER, "namespace": DEPLOYMENT_NAMESPACE},
+            "data": data,
+        }
+        result = self._apply(context, "apply", document, work)
+        if result.returncode != 0:
+            raise SetupError(f"kubectl apply of {MARKER} failed: {result.stderr.strip()}")
+
+    def _release_values(self, context: str | None, revision: int | None = None) -> dict[str, Any]:
+        """Return the values of the last revision of the release, or of the one given."""
+        selected = [] if revision is None else [f"--revision={revision}"]
+        values: dict[str, Any] = json.loads(
+            self._captured(
+                *self._helm(context, "get", "values", RELEASE, *selected, "--all", "--output=json")
             )
         )
-        self._wait_for_address(context, address)
-        self._check_tls(context, address)
+        return values
+
+    def _published_registry(self, values: dict[str, Any]) -> str | None:
+        """Return the registry of a release's published images, or None when it runs others.
+
+        The registry is the part of images.platformServices before the image's name, such
+        as ghcr.io/OWNER.
+        """
+        services = str((values.get("images") or {}).get("platformServices") or "")
+        repository = services.partition("@")[0]
+        if not repository.endswith(_SERVICES_REPOSITORY) or not _REPOSITORY.fullmatch(repository):
+            return None
+        return repository.removesuffix(_SERVICES_REPOSITORY)
+
+    def _await_admission(self, context: str, work: Path) -> None:
+        """Wait until the API server refuses a Job that the admission policy excludes."""
+        probe = {
+            "apiVersion": "batch/v1",
+            "kind": "Job",
+            "metadata": {"name": f"{ROLLOUT_JOB}-probe", "namespace": DEPLOYMENT_NAMESPACE},
+            "spec": {
+                "template": {
+                    "spec": {
+                        "restartPolicy": "Never",
+                        "containers": [{"name": "probe", "image": "registry.invalid/probe"}],
+                    }
+                }
+            },
+        }
+        manifest = work / "admission-probe.json"
+        manifest.write_text(json.dumps(probe))
+        for attempt in range(30):
+            if attempt:
+                self.sleep(2)
+            # A server-side dry run passes admission and creates nothing.
+            result = self.run(
+                self._kubectl(context, "create", "--dry-run=server", f"--filename={manifest}")
+            )
+            if result.returncode != 0 and "heartwood-rollout-jobs" in result.stderr:
+                return
+        raise SetupError(
+            "The admission policy heartwood-rollout-jobs does not refuse a Job of another "
+            "shape, so the deployment function received no rights."
+        )
+
+    def _continuous_deployment(self, context: str, work: Path) -> None:
+        """Install or remove what the deployment function needs, as the options say."""
+        objects = {"apiVersion": "v1", "kind": "List", "metadata": {}}
+        if not self.options.continuous_deployment:
+            removed = self._apply(
+                context, "delete", {**objects, "items": self.deployment_objects("")}, work
+            )
+            if removed.returncode != 0:
+                raise SetupError(
+                    f"kubectl delete of {DEPLOYMENT_NAMESPACE} failed: {removed.stderr.strip()}"
+                )
+            if removed.stdout.strip():
+                self.out(
+                    f"Removed the namespace {DEPLOYMENT_NAMESPACE} with the rights of "
+                    "rollouts, because the deployment has no --continuous-deployment."
+                )
+            return
+        # What runs is the last revision that Helm deployed, as for a rollout.
+        deployed = self._deployed_revision(context)
+        if deployed is None:
+            raise SetupError("--continuous-deployment needs a deployed revision of the release.")
+        values = self._release_values(context, int(deployed["revision"]))
+        registry = self._published_registry(values)
+        if registry is None:
+            services = str((values.get("images") or {}).get("platformServices") or "")
+            raise SetupError(
+                "--continuous-deployment needs the published images: images.platformServices "
+                f"is {services or 'empty'}, which is no heartwood-platform-services image."
+            )
+        repository = f"{registry}/heartwood-deployment"
+        commit = str((values.get("deployment") or {}).get("commit") or "")
+        if not _COMMIT.fullmatch(commit):
+            commit = ""
+        # The namespace and the admission policies come first. The Job's ServiceAccount and
+        # the function's rights follow only once the API server enforces the policies,
+        # which takes a moment after their creation.
+        confining = ("Namespace", "ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding")
+        every = self.deployment_objects(repository)
+        for enforced, items in (
+            (False, [item for item in every if item["kind"] in confining]),
+            (True, [item for item in every if item["kind"] not in confining]),
+        ):
+            if enforced:
+                self._await_admission(context, work)
+            applied = self._apply(context, "apply", {**objects, "items": items}, work)
+            if applied.returncode != 0:
+                raise SetupError(
+                    f"kubectl apply of {DEPLOYMENT_NAMESPACE} failed: {applied.stderr.strip()}"
+                )
+        # An operator can install different images at the same revision. Invalidate
+        # the previous Job's confirmation, including its separately patched key.
+        self._write_marker(
+            context, {"commit": commit, "fingerprint": cluster_fingerprint(), "rollout": "{}"}, work
+        )
+        self.out("")
+        self.out(
+            f"Continuous deployment: the deployment function of {self.options.project} may "
+            f"start rollouts with {repository}."
+        )
+        if commit:
+            self.out(f"Deployed commit: {commit}")
+        else:
+            self.out(
+                "The release names no commit in deployment.commit, so the function starts no "
+                "rollout until a deployment with the values of publish_images.py values."
+            )
+
+    def qualification_binding(self) -> dict[str, Any]:
+        """Return the binding of cluster-admin to the project's qualification identity.
+
+        The qualification installs chart values, launches a session and creates
+        cluster-wide objects around it. Its identity signs in only from the GitHub
+        environment of the qualification, whose reviewers approve each run.
+        """
+        rbac = "rbac.authorization.k8s.io"
+        identity = f"{QUALIFICATION}@{self.options.project}.iam.gserviceaccount.com"
+        return {
+            "apiVersion": f"{rbac}/v1",
+            "kind": "ClusterRoleBinding",
+            "metadata": {
+                "name": QUALIFICATION,
+                "labels": {"app.kubernetes.io/name": QUALIFICATION},
+            },
+            "roleRef": {"apiGroup": rbac, "kind": "ClusterRole", "name": "cluster-admin"},
+            # GKE names a service account that IAM authenticated by its email.
+            "subjects": [{"apiGroup": rbac, "kind": "User", "name": identity}],
+        }
+
+    def _qualification(self, context: str, work: Path) -> None:
+        """Bind or remove the qualification identity's rights, as the options say."""
+        verb = "apply" if self.options.qualification else "delete"
+        result = self._apply(context, verb, self.qualification_binding(), work)
+        if result.returncode != 0:
+            raise SetupError(
+                f"kubectl {verb} of the ClusterRoleBinding {QUALIFICATION} failed: "
+                f"{result.stderr.strip()}"
+            )
+        if self.options.qualification:
+            self.out(
+                f"GKE qualification: {QUALIFICATION}@{self.options.project}"
+                ".iam.gserviceaccount.com administers the cluster."
+            )
+        elif result.stdout.strip():
+            self.out(
+                f"Removed the ClusterRoleBinding {QUALIFICATION}, because the deployment has "
+                "no --qualification."
+            )
+
+    def _prepare_cluster(
+        self,
+        context: str,
+        outputs: dict[str, Any],
+        work: Path,
+        backup: dict[str, Any] | None,
+        rendered: str,
+        client_secret: str | None,
+    ) -> None:
+        """Install the prerequisites and check the nodes before the chart is installed.
+
+        A deployment with --restore then restores the backup, and one with a DNS name
+        requests the platform's certificate. Last, the Secret with the identity provider's
+        client secret is written or checked.
+        """
+        options = self.options
+        prerequisites = [
+            "bash",
+            str(CLUSTER_SCRIPTS / "install-prerequisites.sh"),
+            context,
+            "--load-balancer",
+            outputs["gateway_address"],
+        ]
+        if options.dns_zone:
+            prerequisites += [
+                "--dns01",
+                options.project,
+                options.dns_zone,
+                outputs["dns01_service_account"],
+            ]
+        self._streamed(*prerequisites)
+        # Where the node proxy answers NotFound for the kubelet configuration, the check
+        # takes the limit that the system node pool configures, on whose nodes it runs.
+        pool = self.gcloud.json(
+            "container",
+            "node-pools",
+            "describe",
+            outputs["system_node_pool"],
+            f"--cluster={outputs['cluster_name']}",
+            f"--location={outputs['cluster_location']}",
+            f"--project={options.project}",
+        )
+        configured = ((pool.get("config") or {}).get("kubeletConfig") or {}).get("podPidsLimit")
+        self._streamed(
+            "bash",
+            str(CLUSTER_SCRIPTS / "check-node-requirements.sh"),
+            context,
+            str(outputs["pod_pids_limit"]),
+            *([str(configured)] if configured else []),
+        )
+        if backup:
+            self._restore(context, outputs, backup, rendered, work)
+        elif options.backup:
+            self._refuse_unfinished_restore(context, outputs)
+        if options.dns_name:
+            manifest = work / "certificate.json"
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "apiVersion": "v1",
+                        "kind": "List",
+                        "items": [
+                            {
+                                "apiVersion": "v1",
+                                "kind": "Namespace",
+                                "metadata": {"name": NAMESPACE},
+                            },
+                            self.certificate(),
+                        ],
+                    }
+                )
+            )
+            self._streamed(*self._kubectl(context, "apply", f"--filename={manifest}"))
+        self._provide_client_secret(context, _client_secret_name(rendered), client_secret, work)
+
+    def _read_client_secret(self, name: str) -> str | None:
+        """Return the identity provider's client secret from Secret Manager.
+
+        Without --provider-client-secret, it returns None. One trailing newline, which a
+        secret written with echo ends with, is not part of the client secret. `name` is the
+        Secret that the chart values name for it, empty without an identity provider.
+        """
+        secret = self.options.provider_client_secret
+        if not secret:
+            return None
+        if not name:
+            raise SetupError(
+                "--provider-client-secret needs an identity provider in the chart values, "
+                "with keycloak.identityProvider.alias and clientSecretName; the values name none."
+            )
+        value = self.gcloud.output(
+            "secrets",
+            "versions",
+            "access",
+            "latest",
+            f"--secret={secret}",
+            f"--project={self.options.project}",
+        ).removesuffix("\n")
+        if not value:
+            raise SetupError(
+                f"The latest version of the secret {secret} in Secret Manager is empty."
+            )
+        return value
+
+    def _holds_client_secret(self, context: str, name: str) -> bool:
+        """Return whether the Secret exists with a client secret, without reading its value."""
+        found = self._captured(
+            *self._kubectl(
+                context,
+                f"--namespace={NAMESPACE}",
+                "get",
+                "secret",
+                name,
+                "--ignore-not-found",
+                f'--output=go-template={{{{with .data}}}}{{{{if index . "{CLIENT_SECRET_KEY}"}}}}'
+                "present{{end}}{{end}}",
+            )
+        )
+        return found.strip() == "present"
+
+    def _provide_client_secret(
+        self, context: str, name: str, value: str | None, work: Path
+    ) -> None:
+        """Create or replace the Secret with the identity provider's client secret.
+
+        The manifest with the value goes to kubectl on its standard input. A server-side
+        apply leaves an unchanged Secret as it is and records no copy of the value in an
+        annotation. Without a value, the Secret must exist already, as the operator or a
+        restore created it.
+        """
+        if not name:
+            return
+        if value is None:
+            if self._holds_client_secret(context, name):
+                return
+            raise SetupError(
+                f"The chart values name the Secret {name} in {NAMESPACE} with the identity "
+                f"provider's client secret under the key {CLIENT_SECRET_KEY}, which the "
+                "cluster does not hold, and Keycloak does not start without it. Give "
+                "--provider-client-secret with the secret in Secret Manager, or create the "
+                "Secret as Provider Registration in reference-platform/README.md describes, "
+                "and run deploy again."
+            )
+        namespace = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": NAMESPACE}}
+        created = self._apply(context, "apply", namespace, work)
+        if created.returncode != 0:
+            raise SetupError(f"kubectl apply of the namespace failed: {created.stderr.strip()}")
+        encoded = base64.b64encode(value.encode()).decode()
+        document = {
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "type": "Opaque",
+            "metadata": {"name": name, "namespace": NAMESPACE},
+            "data": {CLIENT_SECRET_KEY: encoded},
+        }
+        arguments = self._kubectl(
+            context,
+            "apply",
+            "--server-side",
+            "--force-conflicts",
+            f"--field-manager={FIELD_MANAGER}",
+            "--filename=-",
+        )
+        result = self.feed(arguments, json.dumps(document))
+        if result.returncode != 0:
+            # kubectl's error does not quote the manifest; the value and its encoding are
+            # removed in case it does.
+            detail = result.stderr.replace(encoded, "[hidden]").replace(value, "[hidden]")
+            raise SetupError(f"kubectl apply of the Secret {name} failed: {detail.strip()}")
+        self.out(
+            f"The Secret {name} holds the client secret of {self.options.provider_client_secret} "
+            "from Secret Manager."
+        )
 
     def deploy(self) -> int:
         """Show the cost, confirm, and run every step of the deployment."""
@@ -734,8 +1782,7 @@ class Deployment:
             # keeps its own, and a rerun reads no offered versions.
             created = "cluster_name" in self.outputs()
             version = _backup_minor(backup) if created else self._cluster_version(backup)
-        if options.backup:
-            self._adopt_plan(version)
+        kept_plan = self._kept_plan() if options.backup else ""
         with TemporaryDirectory(prefix="heartwood-gke-") as directory:
             work = Path(directory)
             plan_file = work / "plan"
@@ -746,7 +1793,7 @@ class Deployment:
                     "-lock-timeout=120s",
                     "-detailed-exitcode",
                     f"-out={plan_file}",
-                    *self._variables(version),
+                    *self._variables(version, kept_plan),
                 )
             )
             if plan.returncode not in (0, 2):
@@ -770,6 +1817,7 @@ class Deployment:
             rendered = self._preflight(
                 files, outputs if "pod_address_range" in outputs else None, work
             )
+            client_secret = self._read_client_secret(_client_secret_name(rendered))
             self._show_cost()
             running, scaled = self.planned(shown)
             self.out("")
@@ -785,16 +1833,25 @@ class Deployment:
                 change
                 for change in shown.get("resource_changes", [])
                 if change.get("change", {}).get("actions") not in (["no-op"], ["read"])
+                or change.get("change", {}).get("importing")
             ]
             self.out("")
             self.out(f"OpenTofu changes: {len(changes)} resource(s).")
             if infrastructure_changes and not changes:
                 self.out("  the outputs of the configuration change")
             for change in changes:
-                actions = "/".join(change["change"]["actions"])
+                importing = ["import"] if change["change"].get("importing") else []
+                actions = "/".join(
+                    [*importing, *(a for a in change["change"]["actions"] if a != "no-op")]
+                )
                 self.out(f"  {actions} {change.get('address', '')}")
             action = "install or upgrade" if release_changes else "unchanged"
             self.out(f"Helm release {RELEASE}: {action}.")
+            if client_secret is not None:
+                self.out(
+                    f"Secret {_client_secret_name(rendered)}: written from the secret "
+                    f"{options.provider_client_secret} in Secret Manager."
+                )
             if backup:
                 self.out(
                     f"Restore: the volume claims, the Secrets and the realm file of the backup "
@@ -806,72 +1863,66 @@ class Deployment:
                 stopped = self._confirm("Create or change these resources? [y/N] ")
                 if stopped is not None:
                     return stopped
+            # A rollout relies on the cluster, the prerequisites, the release and the record
+            # of the deployed commit as they are, so the run holds an installed release
+            # before it changes any of them, and stops when a rollout or another command
+            # holds it. A first installation has no gateway and no rollout, and only checks.
+            holder = None
+            try:
                 if infrastructure_changes:
+                    # The state's outputs can name a cluster that is gone, which the plan
+                    # creates, or one that the plan replaces; the hold belongs only to a
+                    # cluster that the plan keeps.
+                    if "cluster_name" in outputs and _keeps_cluster(shown):
+                        context = self.credentials(outputs, restore=True)
+                        holder = self._hold_release(context, work)
                     self._streamed(
                         *self._tofu("apply", "-input=false", "-lock-timeout=120s", str(plan_file))
                     )
                     outputs = self.outputs()
-                    context = self.credentials(outputs)
-            prerequisites = [
-                "bash",
-                str(CLUSTER_SCRIPTS / "install-prerequisites.sh"),
-                context,
-                "--load-balancer",
-                outputs["gateway_address"],
-            ]
-            if options.dns_zone:
-                prerequisites += [
-                    "--dns01",
-                    options.project,
-                    options.dns_zone,
-                    outputs["dns01_service_account"],
-                ]
-            self._streamed(*prerequisites)
-            self._streamed(
-                "bash",
-                str(CLUSTER_SCRIPTS / "check-node-requirements.sh"),
-                context,
-                str(outputs["pod_pids_limit"]),
-            )
-            if backup:
-                self._restore(context, outputs, backup, rendered)
-            elif options.backup:
-                self._refuse_unfinished_restore(context, outputs)
-            if options.dns_name:
-                manifest = work / "certificate.json"
-                manifest.write_text(
-                    json.dumps(
-                        {
-                            "apiVersion": "v1",
-                            "kind": "List",
-                            "items": [
-                                {
-                                    "apiVersion": "v1",
-                                    "kind": "Namespace",
-                                    "metadata": {"name": NAMESPACE},
-                                },
-                                self.certificate(),
-                            ],
-                        }
-                    )
-                )
-                self._streamed(*self._kubectl(context, "apply", f"--filename={manifest}"))
-
-            self._recover(context, self._release(context))
-            release_changes = self._release_changes(context, files, outputs, generated)
-            fingerprint = self._fingerprint(files, generated)
-            if release_changes:
-                arguments = ["upgrade", "--install", RELEASE, str(CHART), "--create-namespace"]
-                for path in files:
-                    arguments += ["--values", str(path)]
-                arguments += [
-                    "--values",
-                    str(generated),
-                    "--wait",
-                    "--timeout=20m",
-                    f"--description={fingerprint}",
-                ]
-                self._streamed(*self._helm(context, *arguments))
+                    context = self.credentials(outputs, restore=True)
+                if holder is None:
+                    holder = self._hold_release(context, work)
+                else:
+                    self._renew_hold(context, holder, work)
+                installed = self._release(context)
+                marker = self._marker(context)
+                if marker and marker.get("rollout"):
+                    # Clear prior success before even a failed operator install can
+                    # change the release. The hold serializes this with rollout success.
+                    self._write_marker(context, {**marker, "rollout": "{}"}, work)
+                self._prepare_cluster(context, outputs, work, backup, rendered, client_secret)
+                # An upgrade of an installed release restarts the platform's services, so
+                # the gateways stop first.
+                # Writers that an interrupted backup left stopped run again before the hold
+                # ends, so no command starts them while a backup that holds the platform runs.
+                # A release that is not installed has no writers to keep, and no hold.
+                if holder is not None:
+                    self._start_writers(context)
+                if holder is not None and self._release_changes(context, files, outputs, generated):
+                    self._drain(context, holder, work)
+                self._recover(context, installed)
+                release_changes = self._release_changes(context, files, outputs, generated)
+                fingerprint = self._fingerprint(files, generated)
+                if release_changes:
+                    arguments = ["upgrade", "--install", RELEASE, str(CHART), "--create-namespace"]
+                    for path in files:
+                        arguments += ["--values", str(path)]
+                    arguments += [
+                        "--values",
+                        str(generated),
+                        "--wait",
+                        "--timeout=20m",
+                        f"--description={fingerprint}",
+                    ]
+                    self._streamed(*self._helm(context, *arguments))
+                # The recorded commit follows the release before the hold is released, so
+                # no rollout is compared with the commit of the release before.
+                self._continuous_deployment(context, work)
+                self._qualification(context, work)
+            finally:
+                if holder is not None:
+                    self._release_hold(context, holder, work)
 
             self._check_health(context, outputs["gateway_address"])
             if options.backup:
@@ -921,30 +1972,22 @@ class Deployment:
         name = self.backups.plan_name(cluster)
         return next((plan for plan in found.plans if plan.get("name") == name), None)
 
-    def _adopt_plan(self, kubernetes_version: str) -> None:
-        """Take a backup plan that an earlier removal kept into the OpenTofu state.
+    def _kept_plan(self) -> str:
+        """Return the backup plan that an earlier removal kept, or "" without one.
 
         The plan is named after the cluster, so the configuration would otherwise try to
-        create a plan that exists.
+        create a plan that exists. The OpenTofu plan imports it, so the state changes only
+        with the confirmed apply.
         """
         name = self.backups.plan_name(CLUSTER)
         # Before the first apply there is no state to list, and the command fails.
         listed = self.run(self._tofu("state", "list"))
         if listed.returncode == 0 and PLAN_RESOURCE in listed.stdout.split():
-            return
+            return ""
         if self.backups.plan(name) is None:
-            return
-        self.out(f"The backup plan {name} exists and is taken into the OpenTofu state.")
-        self._streamed(
-            *self._tofu(
-                "import",
-                "-input=false",
-                "-lock-timeout=120s",
-                *self._variables(kubernetes_version),
-                PLAN_RESOURCE,
-                name,
-            )
-        )
+            return ""
+        self.out(f"The backup plan {name} exists, and the OpenTofu plan imports it into the state.")
+        return name
 
     def _cluster_version(self, backup: dict[str, Any]) -> str:
         """Return the Kubernetes minor version at which a restore creates the cluster.
@@ -1048,7 +2091,12 @@ class Deployment:
         return secrets, (json.loads(realm) if realm.strip() else None)
 
     def _restore(
-        self, context: str, outputs: dict[str, Any], backup: dict[str, Any], rendered: str
+        self,
+        context: str,
+        outputs: dict[str, Any],
+        backup: dict[str, Any],
+        rendered: str,
+        work: Path,
     ) -> None:
         """Bring the state of a backup into the new cluster, before the chart is installed.
 
@@ -1092,9 +2140,12 @@ class Deployment:
         namespaces = {
             "apiVersion": "v1",
             "kind": "List",
+            "metadata": {"name": "namespaces"},
             "items": platform_backup.state_namespaces(),
         }
-        self._apply(context, namespaces)
+        applied = self._apply(context, "apply", namespaces, work)
+        if applied.returncode != 0:
+            raise SetupError(f"kubectl apply of the namespaces failed: {applied.stderr.strip()}")
         # The plan's schedule waits until the platform runs, so no scheduled backup is
         # taken of a cluster that holds only a part of the state. A plan that a removal
         # kept is paused already, and the OpenTofu configuration leaves the pause alone.
@@ -1141,12 +2192,15 @@ class Deployment:
             raise SetupError(
                 "The restored state does not fit this installation: " + "; ".join(reasons) + "."
             )
-
-    def _apply(self, context: str, manifest: dict[str, Any]) -> None:
-        with TemporaryDirectory(prefix="heartwood-gke-") as directory:
-            path = Path(directory) / "manifest.json"
-            path.write_text(json.dumps(manifest))
-            self._streamed(*self._kubectl(context, "apply", f"--filename={path}"))
+        # The backup's cluster had this name in this location, so it no longer exists; the
+        # gateways record the revocation of the workers that ran in it.
+        try:
+            completed = datetime.fromisoformat(str(backup["completeTime"]))
+            platform_backup.record_restore(
+                self._cluster_kubectl(context), str(backup["name"]), completed
+            )
+        except (KeyError, ValueError, RuntimeError) as error:
+            raise SetupError(f"The restore cannot be recorded: {error}") from None
 
     def _missing(self, context: str, expected: set[tuple[str, str]]) -> list[str]:
         """Name what the cluster lacks of a backup: bound claims, Secrets and the realm file."""
@@ -1261,6 +2315,8 @@ class Deployment:
         context = self.credentials(outputs)
         if not self._has_node(context, 1):
             raise SetupError("The cluster has no ready node; resume it before a backup.")
+        # A deployment that holds the platform ends first, so none fails halfway.
+        self._expired_hold(context)
         self.out(
             "The backup stops the console, the control service, every session's gateway, the "
             "job and data services, the model proxy, Keycloak, the object store and "
@@ -1271,7 +2327,14 @@ class Deployment:
         stopped = self._confirm("Stop the platform and take a backup? [y/N] ")
         if stopped is not None:
             return stopped
-        taken = self._stopped_backup(context, plan, "manual", restart=True)
+        # Under the hold no deployment, rollout or resumption starts the writers again
+        # before the backup is complete.
+        with TemporaryDirectory(prefix="heartwood-gke-") as directory:
+            holder = self._take_hold(context, "backup", Path(directory))
+            try:
+                taken = self._stopped_backup(context, plan, "manual", restart=True)
+            finally:
+                self._release_hold(context, holder, Path(directory))
         self._check_health(context, outputs["gateway_address"])
         self.out("")
         self.out(f"Backup: {taken['name']}")
@@ -1280,6 +2343,161 @@ class Deployment:
         )
         self.out(f"The platform is healthy. Kubernetes context: {context}")
         return 0
+
+    # Rollout.
+
+    def rollout(self) -> int:
+        """Upgrade the release in this cluster to the images of a published record."""
+        try:
+            record = publish_images.parse_record(self.options.record)
+        except (publish_images.RecordError, ValueError) as error:
+            raise SetupError(
+                f"{ROLLOUT_RECORD} holds no record of published images: {error}"
+            ) from None
+        commit = str(record["commit"])
+        if not _COMMIT.fullmatch(self.options.over):
+            raise SetupError(f"{ROLLOUT_OVER} holds no commit")
+        recorded = self._marker(None) is not None
+        with TemporaryDirectory(prefix="heartwood-rollout-") as directory:
+            try:
+                self._roll_out(record, recorded, Path(directory))
+            except BaseException as error:
+                # Only a refusal's own text is recorded; any other failure is in the log.
+                reason = (
+                    str(error)
+                    if isinstance(error, RolloutRefusedError)
+                    else "The rollout failed; the log of the Job has the detail."
+                )
+                if recorded:
+                    self._record_outcome({"commit": commit, "outcome": "failed", "reason": reason})
+                raise
+        self.out("")
+        self.out(f"The platform runs commit {commit}.")
+        return 0
+
+    def _patch_marker(self, data: dict[str, str]) -> Result:
+        """Write single keys of the record of the deployed commit and leave the others."""
+        return self.run(
+            self._kubectl(
+                None,
+                f"--namespace={DEPLOYMENT_NAMESPACE}",
+                "patch",
+                "configmap",
+                MARKER,
+                "--type=merge",
+                f"--patch={json.dumps({'data': data})}",
+            )
+        )
+
+    def _record_commit(self, commit: str) -> None:
+        """Record the commit that the release runs; the rollout does so under the hold."""
+        result = self._patch_marker({"commit": commit})
+        if result.returncode != 0:
+            raise SetupError(f"kubectl patch of {MARKER} failed: {result.stderr.strip()}")
+
+    def _record_outcome(self, outcome: dict[str, str]) -> None:
+        """Record the outcome of a rollout next to the deployed commit.
+
+        Only the outcome is written, because the commit is written under the update hold
+        alone. A failure to record it leaves the Job's own state.
+        """
+        result = self._patch_marker({"rollout": json.dumps(outcome)})
+        if result.returncode != 0:
+            if outcome["outcome"] == "succeeded":
+                raise SetupError("Cannot record the successful rollout.")
+            self.out(f"The outcome of the rollout was not recorded: {result.stderr.strip()}")
+
+    def _roll_out(self, record: dict[str, Any], recorded: bool, work: Path) -> None:
+        commit = record["commit"]
+        if not recorded or (self._release(None) or {}).get("status", "") in _NOT_INSTALLED:
+            raise RolloutRefusedError(
+                "The cluster has no installed release with a record of its deployment; "
+                "gke_deployment.py deploy --continuous-deployment installs the first one."
+            )
+        holder = self._take_hold(None, f"rollout of {commit}", work)
+        try:
+            # Writers that an interrupted backup left stopped run again under the hold, also
+            # when the rollout is refused; the control service, which stops the gateways,
+            # may be one of them.
+            self._start_writers(None)
+            # Under the hold no other command changes the release. What runs is the
+            # last revision that Helm deployed: a later revision of an interrupted or
+            # failed upgrade names a commit that Helm did not deploy.
+            current = self._deployed_revision(None)
+            if current is None:
+                raise RolloutRefusedError(
+                    "The release has no deployed revision; gke_deployment.py deploy "
+                    "--continuous-deployment installs it again."
+                )
+            installed = self._release_values(None, int(current["revision"]))
+            deployed = str((installed.get("deployment") or {}).get("commit") or "")
+            deployed = deployed if _COMMIT.fullmatch(deployed) else ""
+            held = self._marker(None) or {}
+            if held.get("commit", "") != deployed:
+                # A record that names another commit than the release runs, such as one
+                # that a deployment wrote without the hold, is corrected here.
+                self._record_commit(deployed)
+            if deployed != self.options.over:
+                raise RolloutRefusedError(
+                    f"The deployed commit is {deployed or 'unknown'} and no longer "
+                    f"{self.options.over}, with which the deployment function compared "
+                    f"{commit}; request the rollout again."
+                )
+            if held.get("fingerprint") != cluster_fingerprint():
+                raise RolloutRefusedError(
+                    "The cluster prerequisites, the GKE chart values or the OpenTofu "
+                    f"configuration of commit {commit} differ from the ones that "
+                    "gke_deployment.py deploy installed; run deploy with this commit."
+                )
+            registry = self._published_registry(installed)
+            foreign = sorted(
+                name
+                for name, image in record["images"].items()
+                if image["repository"] != f"{registry}/heartwood-{name}"
+            )
+            if foreign:
+                raise RolloutRefusedError(
+                    f"The record's images {', '.join(foreign)} are not from "
+                    f"{registry or 'a registry of published images'}, the registry of the "
+                    "installed release."
+                )
+            self._drain(None, holder, work)
+            # A release that a removal or a first installation left unfinished is the
+            # operator's to finish; a rollout never uninstalls the release.
+            release = self._release(None)
+            status = (release or {}).get("status", "")
+            if status in _NOT_INSTALLED:
+                raise RolloutRefusedError(
+                    f"The release is {status or 'no longer installed'}; "
+                    "gke_deployment.py deploy --continuous-deployment installs it again."
+                )
+            self._recover(None, release)
+            values = work / "images.yaml"
+            values.write_text(publish_images.values(record), encoding="utf-8")
+            # The last release's values stay: the operator's, the cluster facts and the
+            # GKE values. The chart's lookups keep its credentials and its authority.
+            self._streamed(
+                *self._helm(
+                    None,
+                    "upgrade",
+                    RELEASE,
+                    str(CHART),
+                    "--reset-then-reuse-values",
+                    "--values",
+                    str(values),
+                    "--wait",
+                    "--timeout=20m",
+                    "--rollback-on-failure",
+                    f"--description=gke-rollout {commit}",
+                )
+            )
+            # The release runs the commit from here on, whatever the checks below find,
+            # so the commit is recorded before the hold is released.
+            self._record_commit(commit)
+            self._check_workloads(None)
+            self._record_outcome({"commit": commit, "outcome": "succeeded", "reason": ""})
+        finally:
+            self._release_hold(None, holder, work)
 
     # Remove.
 
@@ -1441,6 +2659,8 @@ class Deployment:
         if running:
             location = str(running[0].get("location", ""))
             context = self.credentials({"cluster_name": cluster, "cluster_location": location})
+            # A deployment that holds the platform ends first, so none fails halfway.
+            self._expired_hold(context)
         # A final backup needs a cluster whose nodes run the agent and that still holds the
         # whole platform.
         final = bool(
@@ -1483,7 +2703,28 @@ class Deployment:
         stopped = self._confirm("Delete the deployment? [y/N] ")
         if stopped is not None:
             return stopped
+        with TemporaryDirectory(prefix="heartwood-gke-") as directory:
+            work = Path(directory)
+            # No rollout starts the writers of the final backup again or upgrades the
+            # release while it is uninstalled.
+            holder = self._hold_release(context, work, "remove") if context else None
+            try:
+                self._remove_from_cluster(context, cluster, plan, final)
+            finally:
+                if holder is not None:
+                    self._release_hold(context, holder, work)
+        self._streamed(
+            *self._tofu(
+                "destroy", "-input=false", "-auto-approve", "-lock-timeout=120s", *self._variables()
+            )
+        )
+        return self._removal_inventory(cluster, address)
 
+    def _remove_from_cluster(
+        self, context: str, cluster: str, plan: dict[str, Any] | None, final: bool
+    ) -> None:
+        """Settle the backup plan and remove the platform and the prerequisites."""
+        options = self.options
         # The records of an unfinished restore go first; a backup plan may not be deleted
         # while a restore plan names it.
         restore_plan = self.backups.restore_plan_name(cluster)
@@ -1526,12 +2767,10 @@ class Deployment:
             # Deleting a volume claim deletes its volume and the disk behind it.
             self._wait_for_volumes(context)
             self._streamed("bash", str(CLUSTER_SCRIPTS / "remove-prerequisites.sh"), context)
-        self._streamed(
-            *self._tofu(
-                "destroy", "-input=false", "-auto-approve", "-lock-timeout=120s", *self._variables()
-            )
-        )
 
+    def _removal_inventory(self, cluster: str, address: str) -> int:
+        """Report what the removal left, and return 1 when a resource is left."""
+        options = self.options
         found = self._inventory()
         self.out("")
         self._show_cost(found)
@@ -1681,6 +2920,8 @@ class Deployment:
         self.init()
         outputs, cluster = self._cluster()
         name, location = outputs["cluster_name"], outputs["cluster_location"]
+        # A deployment that holds the platform ends first, so none fails halfway.
+        self._expired_hold(self.credentials(outputs))
         pools = cluster.get("nodePools") or []
         running = [
             pool
@@ -1785,6 +3026,8 @@ class Deployment:
         self.init()
         outputs, cluster = self._cluster()
         name, location = outputs["cluster_name"], outputs["cluster_location"]
+        # A resumption starts writers that a backup holding the platform has stopped.
+        self._expired_hold(self.credentials(outputs))
         state = json.loads(self._captured(*self._tofu("show", "-json")) or "{}")
         bounds = self._bounds(state)
         pools = {str(pool.get("name")): pool for pool in cluster.get("nodePools") or []}
@@ -1835,6 +3078,16 @@ class Deployment:
                         self._resize(zone, group, low)
             if not self._has_node(context, NODE_WAIT_ATTEMPTS):
                 raise SetupError(f"No node of the cluster {name} became ready")
+        # Writers that an interrupted backup left stopped start under a hold, so none that
+        # a backup holding the platform stopped meanwhile starts.
+        with TemporaryDirectory(prefix="heartwood-gke-") as directory:
+            work = Path(directory)
+            holder = self._hold_release(context, work, "resume")
+            if holder is not None:
+                try:
+                    self._start_writers(context)
+                finally:
+                    self._release_hold(context, holder, work)
         self._check_health(context, outputs["gateway_address"])
         if plan := self._backup_plan(name, before):
             self.backups.set_paused(plan, False)
@@ -1863,11 +3116,27 @@ def _retain_days(value: str) -> int:
     return int(value)
 
 
+def _secret_id(value: str) -> str:
+    if not _SECRET_ID.fullmatch(value):
+        raise argparse.ArgumentTypeError(f"{value!r} is not a Secret Manager secret ID")
+    return value
+
+
 def _dns_name(value: str) -> str:
     # argparse also passes the empty default through this function.
     if value and not _DNS_NAME.fullmatch(value):
         raise argparse.ArgumentTypeError(f"{value!r} is not a lowercase DNS name")
     return value
+
+
+def _cidr(value: str) -> str:
+    try:
+        network = ipaddress.ip_network(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r} is not an address range") from None
+    if network.version != 4 or "/" not in value:
+        raise argparse.ArgumentTypeError(f"{value!r} is not an IPv4 range such as 203.0.113.0/24")
+    return str(network)
 
 
 def parse(argv: Iterable[str] | None = None) -> argparse.Namespace:
@@ -1918,7 +3187,33 @@ def parse(argv: Iterable[str] | None = None) -> argparse.Namespace:
         metavar="BACKUP",
         help="restore this backup of the deployment's plan into the new cluster",
     )
+    deploy.add_argument(
+        "--control-plane-allowlist",
+        type=_cidr,
+        action="append",
+        default=[],
+        metavar="CIDR",
+        help="address range that may connect to the Kubernetes API's address; repeatable",
+    )
+    deploy.add_argument(
+        "--continuous-deployment",
+        action="store_true",
+        help="install what the project's deployment function needs to start rollouts",
+    )
+    deploy.add_argument(
+        "--qualification",
+        action="store_true",
+        help="let the project's GKE qualification identity administer the cluster",
+    )
+    deploy.add_argument(
+        "--provider-client-secret",
+        type=_secret_id,
+        metavar="SECRET",
+        help="create the Secret of keycloak.identityProvider.clientSecretName from the latest "
+        "version of this secret in the project's Secret Manager",
+    )
     deploy.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    commands.add_parser("rollout", help=Deployment.rollout.__doc__)
     others = [
         commands.add_parser(name, help=(getattr(Deployment, name).__doc__ or "").splitlines()[0])
         for name in ("backup", "remove", "suspend", "resume")
@@ -1962,12 +3257,16 @@ def main(
     argv: Iterable[str] | None = None,
     run: Runner = run_command,
     stream: Runner = stream_command,
+    feed: Callable[[list[str], str], Result] = run_command,
     handshake: Callable[[str, str, bool], str] = tls_handshake,
     sleep: Callable[[float], None] = time.sleep,
     api: Api | None = None,
 ) -> int:
     """Run the command named on the command line."""
     arguments = parse(argv)
+    # Progress lines appear at once also when the output is piped.
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(line_buffering=True)
     if arguments.command == "deploy":
         options = Options(
             project=arguments.project,
@@ -1982,6 +3281,17 @@ def main(
             backup_schedule=arguments.backup_schedule,
             backup_retain_days=arguments.backup_retain_days,
             restore=arguments.restore,
+            control_plane_allowlist=tuple(arguments.control_plane_allowlist),
+            continuous_deployment=arguments.continuous_deployment,
+            qualification=arguments.qualification,
+            provider_client_secret=arguments.provider_client_secret or "",
+        )
+    elif arguments.command == "rollout":
+        # The Job that runs the rollout is in one cluster and names no project.
+        options = Options(
+            project="",
+            record=os.environ.get(ROLLOUT_RECORD, ""),
+            over=os.environ.get(ROLLOUT_OVER, ""),
         )
     else:
         options = Options(
@@ -1991,7 +3301,13 @@ def main(
             keep_backups=getattr(arguments, "keep_backups", False),
             delete_backups=getattr(arguments, "delete_backups", False),
         )
-    deployment = Deployment(options, run, stream, handshake=handshake, sleep=sleep, api=api)
+    deployment = Deployment(
+        options, run, stream, feed=feed, handshake=handshake, sleep=sleep, api=api
+    )
+    # Kubernetes ends the pod of a rollout Job with SIGTERM, for example when its node is
+    # drained. The rollout then stops its command and releases the update hold.
+    in_job = arguments.command == "rollout"
+    previous = signal.signal(signal.SIGTERM, _terminated) if in_job else None
     try:
         command: Callable[[], int] = getattr(deployment, arguments.command)
         return command()
@@ -2007,6 +3323,9 @@ def main(
             "The command can be run again; it continues from the state it finds.", file=sys.stderr
         )
         return 130
+    finally:
+        if in_job:
+            signal.signal(signal.SIGTERM, previous)
 
 
 if __name__ == "__main__":

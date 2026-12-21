@@ -113,7 +113,7 @@ def change(
 def review(browser: Browser, operation: dict[str, Any]) -> dict[str, Any]:
     """Build the confirmation for the operation control reviewed."""
     status, proposal = change(browser, "/api/operations/proposals", operation, csrf=csrf(browser))
-    assert status == 200, status
+    assert status == 200, (status, proposal)
     assert proposal["operation"] == operation
     assert proposal["effects"]
     return {"operation": operation, "proposal_sha256": proposal["proposal_sha256"]}

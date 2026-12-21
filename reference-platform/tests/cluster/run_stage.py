@@ -15,13 +15,14 @@ hosted-local-route is the hosted stage's last step, which needs the platform upg
 the local model route first. The worker stage runs the two hosted worker tests that the
 workflow's worker stage runs to observe published images; the managed worker qualification
 of deploy/qualify-kubernetes-worker.py, the rest of that stage, runs on its own, on GKE as
-an attended run. The suspend stage removes every node of the cluster and adds nodes again;
-off kind it runs the command lines of --suspend-command and --resume-command for that. The
-restore-seed stage runs the seed phase of the restore test and writes the file of
---restore-record; after the platform was backed up and restored into a new cluster, the
-restore-verify stage reads that file and checks the restored platform, with
---restore-stores-only only what holds for a backup taken at another time. Units are named
-after their files, so give each stage its own output directory.
+an attended run. The suspend stage updates the platform with a rollout, on kind only, and
+removes every node of the cluster and adds nodes again; off kind it runs the command lines
+of --suspend-command and --resume-command for that. The restore-seed stage runs the seed
+phase of the restore test and writes the file of --restore-record; after the platform was
+backed up and restored into a new cluster, the restore-verify stage reads that file and
+checks the restored platform, with --restore-stores-only only what holds for a backup
+taken at another time. Units are named after their files, so give each stage its own
+output directory.
 
 Usage: python ../tests/cluster/run_stage.py STAGE --cluster-context CONTEXT --output DIRECTORY
 [--cluster-profile gke] [--staging-image IMAGE] [--time-limit SECONDS] [--wrapper PROGRAM]
@@ -64,8 +65,8 @@ _OBSERVED = (
     "test_hosted_worker.py::test_the_gateway_discovers_the_route_models_with_its_discovery_key",
     "test_hosted_worker.py::test_an_approved_tool_call_runs_in_the_worker_through_the_model_route",
 )
-# The removal of every node, on a cluster of its own.
-_SUSPEND = ("test_suspend_resume.py",)
+# The update of the platform and the removal of every node, on a cluster of their own.
+_SUSPEND = ("test_platform_update.py", "test_suspend_resume.py")
 # The restore into a new cluster, in two phases with the backup and the restore between.
 _RESTORE = ("test_restore.py",)
 # The sign-in through an identity provider, on an installation with

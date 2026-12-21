@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from oci_identity import check_runtime, node_identity
-from publish_images import read_record
+from publish_images import DEPLOYMENT, read_record
 
 
 def workloads(session: str) -> dict[str, tuple[str, str, str]]:
@@ -94,7 +94,8 @@ def verify(
         raise ValueError("image evidence producer differs from the successful stage attempt")
     roles = workloads(evidence["session"])
     observations = evidence["observations"]
-    if set(observations) != set(roles) or set(roles) != set(record["images"]):
+    # The deployment image runs a rollout and is no workload of the chart.
+    if set(observations) != set(roles) or set(roles) != set(record["images"]) - {DEPLOYMENT}:
         raise ValueError("expected evidence for every published workload")
     for name, (namespace, _, container) in roles.items():
         image = record["images"][name]

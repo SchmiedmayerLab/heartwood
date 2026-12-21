@@ -46,6 +46,11 @@ body {
   line-height: 1.5;
 }
 
+.console-entry-text a {
+  color: var(--color-primary);
+  text-decoration: underline;
+}
+
 .console-entry-hint {
   margin: 16px 0 0;
   color: var(--color-muted-foreground);

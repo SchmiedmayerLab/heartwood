@@ -9,35 +9,22 @@
 from __future__ import annotations
 
 import argparse
-import importlib.util
+import importlib
 import json
 import subprocess
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 
 import pytest
 import yaml
+
+publish_images = importlib.import_module("publish_images")
 
 _TOOLS = Path(__file__).resolve().parents[2] / "tools"
 _CHART = Path(__file__).resolve().parents[2] / "chart" / "heartwood-platform"
 _COMMIT = "0123456789abcdef0123456789abcdef01234567"
 _REGISTRY = "ghcr.io/example-owner"
 _BRANCH = "refs/heads/branch-image-publishing"
-
-
-def _load() -> ModuleType:
-    specification = importlib.util.spec_from_file_location(
-        "publish_images", _TOOLS / "publish_images.py"
-    )
-    assert specification is not None
-    assert specification.loader is not None
-    module = importlib.util.module_from_spec(specification)
-    specification.loader.exec_module(module)
-    return module
-
-
-publish_images = _load()
 
 
 def _digest(index: int) -> str:
@@ -175,6 +162,32 @@ def test_main_build_uses_the_proxy_dockerfile_context(
         "heartwood-litellm:publish",
         str(_TOOLS.parent / "images/litellm"),
     ] in commands
+    # The deployment image takes the chart and the tools from the repository root.
+    assert [
+        "docker",
+        "build",
+        "--file",
+        str(_TOOLS.parent / "images/deployment/Dockerfile"),
+        "--tag",
+        "heartwood-deployment:publish",
+        str(_TOOLS.parents[1]),
+    ] in commands
+
+
+def test_the_record_names_the_deployment_image_and_no_chart_value_pins_it() -> None:
+    record = _record()
+    assert "deployment" in record["images"]
+    assert record["images"]["deployment"]["digest"] not in publish_images.values(record)
+
+
+def test_the_attestation_matrix_covers_every_image_of_the_record() -> None:
+    workflow = yaml.safe_load(
+        (_TOOLS.parents[1] / ".github/workflows/native-qualification.yml").read_text(
+            encoding="utf-8"
+        )
+    )
+    subjects = workflow["jobs"]["image-attestation"]["strategy"]["matrix"]["subject"]
+    assert subjects == [*publish_images.IMAGES, "record"]
 
 
 def test_the_gateway_packaging_of_the_qualification_loads() -> None:
@@ -431,3 +444,19 @@ def test_the_chart_runs_the_pinned_images(tmp_path: Path) -> None:
     for name in ("hosted-gateway", "sandbox-gateway", "worker"):
         image = _record()["images"][name]
         assert f"{image['repository']}@{image['digest']}" in output, name
+    # The console reports the commit of the pinned images.
+    assert pinned["deployment"] == {"commit": _COMMIT}
+    (console,) = [
+        json.loads(item["data"]["configuration.json"])
+        for item in yaml.safe_load_all(output)
+        if item is not None
+        and item["kind"] == "ConfigMap"
+        and item["metadata"]["name"] == "heartwood-console"
+    ]
+    assert console["deployment"] == {"commit": _COMMIT, "preview": False}
+
+
+def test_a_commit_of_digits_alone_stays_a_string_in_the_values() -> None:
+    record = _record()
+    record["commit"] = "1" * 40
+    assert yaml.safe_load(publish_images.values(record))["deployment"]["commit"] == "1" * 40

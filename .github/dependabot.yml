@@ -55,6 +55,7 @@ updates:
       - "/images"
       - "/images/platform"
       - "/images/worker/candidate"
+      - "/reference-platform/images/deployment"
       - "/reference-platform/images/funnel"
       - "/reference-platform/services"
     patterns: ["*"]
@@ -67,6 +68,15 @@ updates:
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
   - package-ecosystem: "opentofu"
     directory: "/reference-platform/infrastructure/gke"
+    patterns: ["*"]
+    multi-ecosystem-group: "weekly-dependencies"
+    cooldown:
+      default-days: 7
+  # The Cloud Run functions pin their direct dependencies in requirements.txt.
+  - package-ecosystem: "pip"
+    directories:
+      - "/reference-platform/infrastructure/gke/deployment"
+      - "/reference-platform/infrastructure/gke/spend-limit"
     patterns: ["*"]
     multi-ecosystem-group: "weekly-dependencies"
     cooldown:

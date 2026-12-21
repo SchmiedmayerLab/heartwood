@@ -382,12 +382,18 @@ def test_copy_writes_verified_objects_readable_by_every_user(tmp_path: Path) -> 
     tmp_path.chmod(0o777)
     (tmp_path / "lost+found").mkdir()
     (tmp_path / "leftover").write_text("from a failed job")
+    (tmp_path / "data" / "removed").mkdir(parents=True)
+    (tmp_path / "data" / "removed" / "partial.csv").write_text("from a failed job")
     copy(_copy_plan(_CONTENT), _store(_CONTENT), tmp_path)
-    written = tmp_path / "synthetic-cohort" / "participants.csv"
+    data = tmp_path / "data"
+    written = data / "synthetic-cohort" / "participants.csv"
     assert written.read_bytes() == _CONTENT["participants.csv"]
     assert written.stat().st_mode & 0o777 == 0o644
-    assert (tmp_path / "synthetic-cohort").stat().st_mode & 0o777 == 0o755
-    assert sorted(path.name for path in tmp_path.iterdir()) == ["lost+found", "synthetic-cohort"]
+    assert (data / "synthetic-cohort").stat().st_mode & 0o777 == 0o755
+    assert data.stat().st_mode & 0o777 == 0o755
+    # Workers mount the data directory, which holds the datasets and nothing else.
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["data", "lost+found"]
+    assert [path.name for path in data.iterdir()] == ["synthetic-cohort"]
     assert tmp_path.stat().st_mode & 0o777 == 0o777
 
 
@@ -396,7 +402,7 @@ def test_copy_preserves_files_with_partial_suffixes(tmp_path: Path) -> None:
 
     copy(_copy_plan(objects), _store(objects), tmp_path)
 
-    dataset = tmp_path / "synthetic-cohort"
+    dataset = tmp_path / "data" / "synthetic-cohort"
     assert {path.name: path.read_bytes() for path in dataset.iterdir()} == objects
 
 
@@ -407,7 +413,7 @@ def test_copy_failure_keeps_verified_partial_suffixed_object(tmp_path: Path) -> 
     with pytest.raises(CopyError, match="checksum"):
         copy(_copy_plan(objects), _store(served), tmp_path)
 
-    dataset = tmp_path / "synthetic-cohort"
+    dataset = tmp_path / "data" / "synthetic-cohort"
     assert {path.name: path.read_bytes() for path in dataset.iterdir()} == {
         "report.csv.partial": objects["report.csv.partial"]
     }

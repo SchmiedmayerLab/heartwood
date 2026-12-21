@@ -144,7 +144,8 @@ See [Diagnostics and Troubleshooting](../reference/troubleshooting.md#browser-ac
 
 ## Manage Projects in the Platform Console
 
-Open the console address your operator provides and choose **Sign in** to use your platform account.
+Open the console address your operator provides; it takes you to the sign-in of your installation, such as your institution's, and back to the console.
+After you sign out, the console stays signed out until you choose **Sign in**.
 Under **Projects**, choose **Open session** to continue in the project's browser interface if the session is running.
 To start or resume a session, choose **Launch**, review the effects, and select **Launch Session**.
 Choose **Open session** when it appears.

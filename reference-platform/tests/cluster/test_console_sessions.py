@@ -99,6 +99,16 @@ def _review_and_send(browser: Browser, operation: dict[str, Any]) -> dict[str, A
     return _send(browser, console.review(browser, operation))
 
 
+def _administer(browser: Browser, operation: dict[str, Any]) -> dict[str, Any]:
+    """Review and send a change that only the administrator role allows.
+
+    The administrator signs in again first, so the review and the change fall within the
+    recent sign-in bound of 60 seconds of values-fixtures.yaml.
+    """
+    console.sign_in(browser, fresh=True)
+    return _review_and_send(browser, operation)
+
+
 def _signed_in(cluster: Cluster, pod: str, username: str) -> Browser:
     browser = Browser(cluster, pod, username)
     _served(browser)
@@ -139,7 +149,7 @@ def test_a_member_launches_in_a_registry_only_project(cluster: Cluster, pod: str
         "amount": "10",
     }
     for operation in (create, allocate):
-        _review_and_send(administrator, operation)
+        _administer(administrator, operation)
 
     username = "researcher-four"
     status, invitation = reviewed_operation(
@@ -236,7 +246,7 @@ def test_an_owner_manages_a_named_invitation_and_the_member_through_the_console(
 ) -> None:
     administrator = _signed_in(cluster, pod, "researcher-one")
     project = f"members-{uuid.uuid4().hex[:8]}"
-    _review_and_send(
+    _administer(
         administrator,
         {
             "kind": "project.create",
@@ -245,7 +255,7 @@ def test_an_owner_manages_a_named_invitation_and_the_member_through_the_console(
             "policy_ref": "synthetic-policy",
         },
     )
-    issued = _review_and_send(
+    issued = _administer(
         administrator,
         {
             "kind": "member.invite",
@@ -255,7 +265,8 @@ def test_an_owner_manages_a_named_invitation_and_the_member_through_the_console(
         },
     )["invitation"]
     owner_token = console_token(cluster, pod, "researcher-two")
-    assert _redeem(cluster, pod, owner_token, issued["code"])[0] == 200
+    redeemed = _redeem(cluster, pod, owner_token, issued["code"])[0]
+    assert redeemed == 200
 
     try:
         owner = _signed_in(cluster, pod, "researcher-two")
@@ -300,9 +311,8 @@ def test_an_owner_manages_a_named_invitation_and_the_member_through_the_console(
         _review_and_send(owner, {"kind": "member.remove", "project": project, "researcher": target})
         assert all(member.researcher != target for member in _administered(owner, project).members)
     finally:
-        console.sign_in(administrator, fresh=True)
         for member in _administered(administrator, project).members:
-            _review_and_send(
+            _administer(
                 administrator,
                 {"kind": "member.remove", "project": project, "researcher": member.researcher},
             )

@@ -399,6 +399,9 @@ SPDX-License-Identifier: MIT
 **Workload Identity**
 : The GKE mechanism through which a Kubernetes service account acts as a Google service account without a key.
 
+**Workload identity federation**
+: The Google Cloud mechanism through which a workload outside Google Cloud, such as a GitHub Actions job, exchanges a token of its own identity provider for short-lived Google credentials without a service account key; a workload identity pool and its provider state which tokens are accepted.
+
 **Workload prediction**
 : One revision of a research plan's elements, such as exploration, batch, and inference work, with their quantities, runtime profiles, assumptions, and uncertainty, which a platform prices into an estimate.
 

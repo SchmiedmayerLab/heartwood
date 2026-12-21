@@ -196,6 +196,7 @@ def create_app(
     requests: Requests | None = None,
     administration: Administration | None = None,
     administrator_roles: Callable[[ConsoleUser], object] | None = None,
+    ready: Callable[[], bool] = lambda: True,
 ) -> Starlette:
     """Build the application around the launch service, the prices and the verifiers.
 
@@ -213,7 +214,7 @@ def create_app(
     budgets the person may see and the changes offered to them; operation proposals come
     with ``operations``. ``administrator_roles`` records, for each console token, whether
     it names the realm role that grants the administrator role; without it, no realm role
-    grants it.
+    grants it. ``/healthz`` answers HTTP 503 until ``ready`` returns true.
     """
     if prices.denomination != ledger.denomination:
         raise ValueError("Price sheet and ledger denominations differ")
@@ -278,6 +279,8 @@ def create_app(
         )
 
     def health(_: Request) -> Response:
+        if not ready():
+            return JSONResponse({"status": "starting"}, status_code=503)
         return JSONResponse({"status": "ok"})
 
     def rotate(request: Request) -> Response:

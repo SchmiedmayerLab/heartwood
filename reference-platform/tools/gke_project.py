@@ -24,6 +24,25 @@ backup plans and backups of Backup for GKE. With ``--backup``, the setup enables
 Backup for GKE API and grants the operator ``roles/gkebackup.admin``, which a deployment
 with backups needs; without it, that role of the operator is removed.
 
+With ``--deployment ENVIRONMENT``, ``setup`` also prepares deployments of the platform
+from the GitHub environment of that name: a workload identity pool and provider that
+accept only tokens of that environment's deployment workflow of the repository, the
+deployment identity ``heartwood-deployment``, which those tokens may act as and whose
+only role is the invoker role on the deployment function, and the function
+``heartwood-deployment`` with its own service account, which may connect to the
+project's clusters and holds no other role. It prints the values for the variables of
+the GitHub environment. No key is created.
+
+With ``--qualification``, ``setup`` prepares the GKE qualification from the GitHub
+environment ``gke-qualification``: a provider of the same workload identity pool that
+accepts only tokens of that environment's qualification workflow on main, the identity
+``heartwood-qualification``, which those tokens may act as and which may only connect to
+the project's clusters and write to the Artifact Registry repository
+``heartwood-qualification``, and that repository for the qualification's own test images,
+whose images are deleted 14 days after they were pushed and which the service account of
+the cluster's nodes may read once the cluster is deployed. It prints the values for the
+variables of the GitHub environment. No key is created.
+
 ``cost`` lists the clusters, VMs, disks, addresses, forwarding rules, backup plans and
 backups of a project with an estimated cost per hour from list prices, the state of each
 backup plan, and the latest cost that the spend limit function received. It changes
@@ -37,7 +56,7 @@ into the request header.
 
 Usage: gke_project.py setup --project ID [--budget USD | --no-budget] [--alert-email ADDRESS]
            [--encrypt-to CERTIFICATE [--output FILE] [--new-key]] [--dns-zone ZONE]
-           [--backup] [--yes]
+           [--backup] [--deployment ENVIRONMENT] [--qualification] [--yes]
        gke_project.py cost --project ID
 """
 
@@ -45,6 +64,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import re
@@ -62,18 +82,98 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
-FUNCTION_SOURCE = ROOT / "reference-platform/infrastructure/gke/spend-limit"
-FUNCTION_FILES = ("main.py", "requirements.txt")
+_GKE = ROOT / "reference-platform/infrastructure/gke"
+# The files of each function's source directory, by the name under which they are deployed.
+LIMIT_FILES = {
+    "main.py": _GKE / "spend-limit/main.py",
+    "requirements.txt": _GKE / "spend-limit/requirements.txt",
+}
+DEPLOYMENT_FILES = {
+    "main.py": _GKE / "deployment/function.py",
+    "requirements.txt": _GKE / "deployment/requirements.txt",
+    "publish_images.py": ROOT / "reference-platform/tools/publish_images.py",
+}
 REGION = "us-central1"
 OPERATOR = "heartwood-operator"
 LIMIT = "heartwood-spend-limit"
 LIMIT_BUILD = f"{LIMIT}-build"
+# The deployment identity, which a GitHub environment's workflow acts as and which may
+# only invoke the deployment function of the same name; the function's own service
+# account, which starts rollouts in the cluster; and the account that builds the function.
+DEPLOYMENT = "heartwood-deployment"
+DEPLOYMENT_FUNCTION = f"{DEPLOYMENT}-function"
+DEPLOYMENT_BUILD = f"{DEPLOYMENT}-build"
+# The identity that the GKE qualification workflow acts as.
+QUALIFICATION = "heartwood-qualification"
 ACCOUNT_NAMES = {
     OPERATOR: "Heartwood GKE test operator",
     LIMIT: "Heartwood spend limit",
     LIMIT_BUILD: "Heartwood spend limit build",
+    DEPLOYMENT: "Heartwood deployment from GitHub",
+    DEPLOYMENT_FUNCTION: "Heartwood deployment function",
+    DEPLOYMENT_BUILD: "Heartwood deployment function build",
+    QUALIFICATION: "Heartwood GKE qualification from GitHub",
 }
 SOURCE_LABEL = "heartwood-source"
+# The repository whose deployment workflow may deploy, by name and by the numeric
+# identifiers of the repository and its owner, which GitHub never assigns again and which
+# stay the same when either is renamed.
+REPOSITORY = "SchmiedmayerLab/heartwood"
+REPOSITORY_ID = "1292868982"
+REPOSITORY_OWNER_ID = "286150337"
+DEPLOYMENT_WORKFLOW = ".github/workflows/platform-deployment.yml"
+# The ref from which images are published, and each environment that is deployed from
+# GitHub with the ref of the workflow runs that may deploy it and the workflow that calls
+# the deployment workflow for it.
+PUBLISHED_REF = "refs/heads/main"
+DEPLOYMENT_ENVIRONMENTS = {
+    "dev": ("refs/heads/main", ".github/workflows/continuous-deployment.yml"),
+}
+GITHUB_ISSUER = "https://token.actions.githubusercontent.com"
+DEPLOYMENT_POOL = "github"
+DEPLOYMENT_PROVIDER = "heartwood"
+PROVIDER_MAPPING = {
+    "google.subject": "assertion.sub",
+    "attribute.environment": "assertion.environment",
+}
+# The function's service account reads the cluster's endpoint and connects to it; what
+# it may do in the cluster follows from Kubernetes RBAC alone.
+DEPLOYMENT_ROLE = "heartwoodDeploymentFunction"
+CONNECT_PERMISSIONS = ("container.clusters.connect", "container.clusters.get")
+# The GKE qualification: the GitHub environment and workflow whose tokens may act as the
+# qualification identity, the provider that accepts them, and the identity's role, with
+# which it reads the cluster's endpoint and connects to it; what it may do in the cluster
+# follows from Kubernetes RBAC alone.
+QUALIFICATION_ENVIRONMENT = "gke-qualification"
+QUALIFICATION_WORKFLOW = ".github/workflows/gke-qualification.yml"
+QUALIFICATION_PROVIDER = "heartwood-qualification"
+QUALIFICATION_ROLE = "heartwoodQualification"
+# The Docker repository in REGION that holds the qualification's own test images, which
+# the identity may write and the nodes read, and its cleanup policy.
+REGISTRY = "heartwood-qualification"
+REGISTRY_WRITER = "roles/artifactregistry.writer"
+REGISTRY_READER = "roles/artifactregistry.reader"
+REGISTRY_CLEANUP = "delete-after-14-days"
+REGISTRY_POLICIES = [
+    {
+        "name": REGISTRY_CLEANUP,
+        "action": {"type": "Delete"},
+        "condition": {"tagState": "any", "olderThan": "14d"},
+    }
+]
+# The custom role of each identity of the pool, with its title.
+ROLE_TITLES = {
+    DEPLOYMENT_ROLE: "Heartwood deployment function",
+    QUALIFICATION_ROLE: "Heartwood GKE qualification",
+}
+WORKLOAD_IDENTITY_USER = "roles/iam.workloadIdentityUser"
+INVOKER = "roles/run.invoker"
+# The cluster of the OpenTofu configuration by its default name, which the function rolls
+# out to and which the deployment tool assumes when the state has no outputs, and the
+# service account of its nodes, which OpenTofu creates.
+CLUSTER = "heartwood-reference"
+CLUSTER_LOCATION = "us-central1-a"
+NODES = f"{CLUSTER}-nodes"
 OUTPUT = Path("heartwood-gke-credentials.pem")
 TOKEN_CREATOR = "roles/iam.serviceAccountTokenCreator"
 OPERATOR_ROLES = (
@@ -121,9 +221,30 @@ LIMIT_APIS = (
     "logging.googleapis.com",
     "monitoring.googleapis.com",
 )
+DEPLOYMENT_APIS = (
+    "sts.googleapis.com",
+    "cloudfunctions.googleapis.com",
+    "cloudbuild.googleapis.com",
+    "run.googleapis.com",
+    "artifactregistry.googleapis.com",
+    "logging.googleapis.com",
+)
+QUALIFICATION_APIS = ("sts.googleapis.com", "artifactregistry.googleapis.com")
 # Connecting the budget to the topic and deploying the function's service set access
 # policies, which Owner may do and Editor may not.
 CALLER_LIMIT_ROLES = ("roles/pubsub.admin", "roles/run.admin")
+# The pool and its provider, the custom role, and the function's access policy.
+CALLER_DEPLOYMENT_ROLES = (
+    "roles/iam.workloadIdentityPoolAdmin",
+    "roles/iam.roleAdmin",
+    "roles/run.admin",
+)
+# The pool and its provider, the custom role, and the repository with its access policy.
+CALLER_QUALIFICATION_ROLES = (
+    "roles/iam.workloadIdentityPoolAdmin",
+    "roles/iam.roleAdmin",
+    "roles/artifactregistry.admin",
+)
 # Bindings on a service account need iam.serviceAccounts.setIamPolicy.
 CALLER_ACCOUNT_ROLES = ("roles/iam.serviceAccountAdmin", "roles/iam.securityAdmin")
 # The operator creates the platform's records in one managed zone and lets the DNS-01
@@ -172,6 +293,15 @@ class SetupError(Exception):
     """A command or request failed, or the project is not ready for the setup."""
 
 
+class ApiError(SetupError):
+    """A REST request was answered with an HTTP error status."""
+
+    def __init__(self, message: str, status: int) -> None:
+        """Keep the message and the answer's status."""
+        super().__init__(message)
+        self.status = status
+
+
 class BudgetError(SetupError):
     """The budget cannot be set up safely by retrying."""
 
@@ -190,14 +320,29 @@ Runner = Callable[[list[str]], Result]
 Api = Callable[[str, str, dict[str, Any] | None], Any]
 
 
-def run_command(arguments: list[str]) -> Result:
-    """Run a command and capture its output; a command that would ask a question fails."""
+# The longest a single command may run, such as deploying a function, before it fails.
+COMMAND_TIMEOUT = 30 * 60
+
+
+def run_command(arguments: list[str], text_input: str | None = None) -> Result:
+    """Run a command and capture its output; a command that would ask a question fails.
+
+    `text_input` is the command's standard input, which is otherwise empty.
+    """
     try:
         completed = subprocess.run(
-            arguments, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False
+            arguments,
+            stdin=subprocess.DEVNULL if text_input is None else None,
+            input=text_input,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=COMMAND_TIMEOUT,
         )
     except FileNotFoundError:
         return Result(127, "", f"{arguments[0]} is not installed or not on PATH")
+    except subprocess.TimeoutExpired:
+        return Result(124, "", f"{arguments[0]} did not finish within {COMMAND_TIMEOUT} seconds")
     return Result(completed.returncode, completed.stdout, completed.stderr)
 
 
@@ -208,24 +353,90 @@ def _parse(text: str, source: str) -> Any:  # noqa: ANN401
         raise SetupError(f"{source} answered with malformed JSON") from None
 
 
+# Google applies a change to access, such as a new role or a new service account, usually
+# within two minutes and at most within seven; a newly enabled API also refuses calls for
+# a while. Until then, calls that depend on the change are refused or do not find the
+# account.
+SETTLE_SECONDS = 7 * 60
+SETTLE_PAUSE = 20
+# The Pub/Sub service agent exists only in older projects, so its binding waits this long.
+AGENT_LIMIT = 60
+UNSETTLED = ("PERMISSION_DENIED", "does not have permission", "does not exist", "NOT_FOUND")
+
+
 class Gcloud:
     """Runs gcloud and other commands through a runner."""
 
-    def __init__(self, run: Runner, sleep: Callable[[float], None] = time.sleep) -> None:
-        """Use a runner for every command and a sleep function between retries."""
+    def __init__(
+        self,
+        run: Runner,
+        sleep: Callable[[float], None] = time.sleep,
+        report: Callable[[str], None] = print,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        """Use a runner for every command, a sleep function, a progress report and a clock."""
         self.run = run
         self.sleep = sleep
+        self.report = report
+        self.clock = clock
+        self.settling = False
+        # The clock's time at the last change.
+        self.since = 0.0
+
+    def changed(self) -> None:
+        """Note a change; later refusals are retried until Google applies it."""
+        self.settling = True
+        self.since = self.clock()
+
+    @property
+    def waited(self) -> int:
+        """Return the whole seconds since the last change, the time of its commands included."""
+        return int(self.clock() - self.since) if self.settling else 0
+
+    def wait(
+        self,
+        what: str,
+        error: str | None,
+        limit: int = SETTLE_SECONDS,
+        pause: int = SETTLE_PAUSE,
+        started: int | None = None,
+    ) -> bool:
+        """Pause with a progress line when a change of the run may cause the error.
+
+        An error of None counts as one that the change may cause. Return whether the
+        call should be tried again: only after a change, and while less than `limit`
+        seconds have been waited since the last change, or, given `started`, the
+        seconds since the change when the failed call started.
+        """
+        unsettled = error is None or any(text in error for text in UNSETTLED)
+        elapsed = self.waited if started is None else started
+        if not (self.settling and unsettled and elapsed < limit):
+            return False
+        self.report(
+            f"Waiting for Google Cloud to apply the changes before {what} "
+            f"({self.waited} of at most {limit} seconds)."
+        )
+        self.sleep(pause)
+        return True
 
     def call(self, *arguments: str) -> Result:
         """Run gcloud and return the result, whether it succeeded or not."""
         return self.run(["gcloud", *arguments])
 
-    def output(self, *arguments: str) -> str:
-        """Run gcloud and return its standard output; fail with its error output."""
-        result = self.call(*arguments)
-        if result.returncode != 0:
-            raise SetupError(f"gcloud {' '.join(arguments[:3])} failed: {result.stderr.strip()}")
-        return result.stdout
+    def output(self, *arguments: str, limit: int | None = None) -> str:
+        """Run gcloud and return its standard output; fail with its error output.
+
+        After a change, a refusal that the change may cause is retried until
+        SETTLE_SECONDS have passed since the change, or `limit` seconds in this call.
+        """
+        what = f"gcloud {' '.join(arguments[:3])}"
+        bound = SETTLE_SECONDS if limit is None else min(SETTLE_SECONDS, self.waited + limit)
+        while True:
+            result = self.call(*arguments)
+            if result.returncode == 0:
+                return result.stdout
+            if not self.wait(what, result.stderr, bound):
+                raise SetupError(f"{what} failed: {result.stderr.strip()}")
 
     def json(self, *arguments: str) -> Any:  # noqa: ANN401
         """Run gcloud with JSON output and return the parsed answer."""
@@ -242,16 +453,6 @@ class Gcloud:
     def succeeds(self, *arguments: str) -> bool:
         """Return whether a gcloud command succeeds."""
         return self.call(*arguments).returncode == 0
-
-    def retry(self, attempts: int, pause: float, *arguments: str) -> None:
-        """Run gcloud until it succeeds, pausing between attempts."""
-        for attempt in range(attempts):
-            if attempt:
-                self.sleep(pause)
-            result = self.call(*arguments)
-            if result.returncode == 0:
-                return
-        raise SetupError(f"gcloud {' '.join(arguments[:3])} failed: {result.stderr.strip()}")
 
 
 def google_api(
@@ -282,7 +483,8 @@ def google_api(
                     tokens.clear()
                     continue
                 answer = error.read().decode(errors="replace")[:2000]
-                raise SetupError(f"{method} {url} answered {error.code}: {answer}") from None
+                message = f"{method} {url} answered {error.code}: {answer}"
+                raise ApiError(message, error.code) from None
             except urllib.error.URLError as error:
                 raise SetupError(f"{method} {url} failed: {error.reason}") from None
         raise AssertionError("unreachable")
@@ -394,6 +596,10 @@ class Options:
     dns_zone: str | None = None
     # Whether the operator manages backups and restores of Backup for GKE.
     backup: bool = False
+    # The GitHub environment whose workflow may deploy the platform to this project.
+    deployment: str | None = None
+    # Whether the GKE qualification workflow may qualify this project's cluster.
+    qualification: bool = False
 
 
 @dataclass
@@ -417,6 +623,16 @@ class Survey:
     keys: list[str]
     # The IAM policy of the managed zone of --dns-zone.
     zone_policy: dict[str, Any] | None = None
+    # With --deployment or --qualification: whether the pool exists, and each provider and
+    # role as found, by name.
+    pool: bool = False
+    providers: dict[str, dict[str, Any] | None] = field(default_factory=dict)
+    roles: dict[str, dict[str, Any] | None] = field(default_factory=dict)
+    # With --qualification: the repository and its IAM policy as found, and whether the
+    # service account of the cluster's nodes exists.
+    registry: dict[str, Any] | None = None
+    registry_policy: dict[str, Any] = field(default_factory=dict)
+    nodes: bool = False
     apis: list[str] = field(default_factory=list)
     new_accounts: list[str] = field(default_factory=list)
     project_grants: list[Grant] = field(default_factory=list)
@@ -427,16 +643,84 @@ class Survey:
     project_removals: list[Grant] = field(default_factory=list)
     # The operator's management of Backup for GKE, which a setup without --backup removes.
     backup_removals: list[Grant] = field(default_factory=list)
+    # Bindings on the qualification registry.
+    registry_grants: list[Grant] = field(default_factory=list)
 
 
-def _function_hash(arguments: list[str]) -> str:
+def _function_hash(files: Mapping[str, Path], arguments: list[str]) -> str:
     """Return a label value that identifies the function source and its deployment."""
     digest = hashlib.sha256()
-    for name in FUNCTION_FILES:
-        digest.update(name.encode() + b"\0" + (FUNCTION_SOURCE / name).read_bytes() + b"\0")
+    for name, path in files.items():
+        digest.update(name.encode() + b"\0" + path.read_bytes() + b"\0")
     digest.update("\0".join(arguments).encode())
     # Label values have at most 63 characters.
     return digest.hexdigest()[:32]
+
+
+def provider_name(environment: str) -> str:
+    """Return the provider of the pool that accepts the tokens of a GitHub environment."""
+    return (
+        QUALIFICATION_PROVIDER if environment == QUALIFICATION_ENVIRONMENT else DEPLOYMENT_PROVIDER
+    )
+
+
+def provider_condition(environment: str) -> str:
+    """Return the condition under which the provider accepts a token of GitHub.
+
+    The token must come from a job of the environment's workflow on the environment's ref,
+    in the GitHub environment of that name, of the repository with these identifiers, in
+    a run of the workflow that starts it: for a deployment, the deployment workflow called
+    by the workflow that deploys the environment; for the qualification, the qualification
+    workflow on main, started on its own.
+    """
+    if environment == QUALIFICATION_ENVIRONMENT:
+        ref, job, caller = PUBLISHED_REF, QUALIFICATION_WORKFLOW, QUALIFICATION_WORKFLOW
+    else:
+        (ref, caller), job = DEPLOYMENT_ENVIRONMENTS[environment], DEPLOYMENT_WORKFLOW
+    return " && ".join(
+        [
+            f"assertion.repository_id == '{REPOSITORY_ID}'",
+            f"assertion.repository_owner_id == '{REPOSITORY_OWNER_ID}'",
+            f"assertion.environment == '{environment}'",
+            f"assertion.ref == '{ref}'",
+            f"assertion.job_workflow_ref == '{REPOSITORY}/{job}@{ref}'",
+            f"assertion.workflow_ref == '{REPOSITORY}/{caller}@{ref}'",
+        ]
+    )
+
+
+def _deployment_arguments(project: str, environment: str, source: Path) -> list[str]:
+    settings = {
+        "DEPLOYMENT_ENVIRONMENT": environment,
+        "DEPLOYMENT_PROJECT": project,
+        "DEPLOYMENT_CLUSTER_LOCATION": CLUSTER_LOCATION,
+        "DEPLOYMENT_CLUSTER": CLUSTER,
+        "DEPLOYMENT_REPOSITORY": REPOSITORY,
+        "DEPLOYMENT_REPOSITORY_ID": REPOSITORY_ID,
+        "DEPLOYMENT_SOURCE_REF": PUBLISHED_REF,
+    }
+    build_email = _account_email(DEPLOYMENT_BUILD, project)
+    return [
+        "functions",
+        "deploy",
+        DEPLOYMENT,
+        "--gen2",
+        f"--project={project}",
+        f"--region={REGION}",
+        "--runtime=python312",
+        f"--source={source}",
+        "--entry-point=deployment",
+        "--trigger-http",
+        # Cloud Run admits only callers with the invoker role on the function.
+        "--no-allow-unauthenticated",
+        "--timeout=120s",
+        "--memory=512Mi",
+        "--max-instances=2",
+        "--set-env-vars=" + ",".join(f"{name}={value}" for name, value in settings.items()),
+        f"--service-account={_account_email(DEPLOYMENT_FUNCTION, project)}",
+        f"--build-service-account=projects/{project}/serviceAccounts/{build_email}",
+        "--quiet",
+    ]
 
 
 def _deploy_arguments(project: str, source: Path) -> list[str]:
@@ -547,6 +831,12 @@ class Setup:
         self.limit_checked = False
         self.budget_ok = False
         self.deployed = False
+        # Whether the deployment function runs and its identity may invoke it.
+        self.deployment_ready = False
+        # Whether the qualification's environment can sign in, and whether in addition the
+        # cluster's nodes can pull from its registry.
+        self.qualification_signin = False
+        self.qualification_ready = False
 
     # Survey, before any change.
 
@@ -629,6 +919,79 @@ class Setup:
                 )
                 or {}
             )
+        pool = False
+        providers: dict[str, dict[str, Any] | None] = {}
+        roles: dict[str, dict[str, Any] | None] = {}
+        if self._environments():
+            found = gcloud.optional_json(
+                "iam", "workload-identity-pools", "describe", *self._pool()
+            )
+            pool = found is not None
+            for environment in self._environments():
+                name = provider_name(environment)
+                providers[name] = (
+                    gcloud.optional_json(
+                        "iam",
+                        "workload-identity-pools",
+                        "providers",
+                        "describe",
+                        *self._provider(name),
+                    )
+                    if pool
+                    else None
+                )
+            for name in self._roles():
+                roles[name] = gcloud.optional_json(
+                    "iam", "roles", "describe", name, f"--project={project}"
+                )
+            # A deleted pool, provider or role keeps its name for 30 days, and a provider
+            # with audiences of its own accepts tokens that were requested for them; the
+            # setup changes none of these on its own.
+            unusable = [
+                name
+                for name, item in (
+                    (f"workload identity pool {DEPLOYMENT_POOL}", found),
+                    *((f"provider {name}", item) for name, item in providers.items()),
+                )
+                if item is not None
+                and (item.get("state", "ACTIVE") != "ACTIVE" or item.get("disabled"))
+            ]
+            unusable += [
+                f"role {name}" for name, item in roles.items() if item and item.get("deleted")
+            ]
+            if unusable:
+                raise SetupError(
+                    f"The {' and the '.join(unusable)} of the project is deleted or disabled; "
+                    "restore it with gcloud, or wait until its name is free again."
+                )
+            for name, item in providers.items():
+                oidc = (item or {}).get("oidc") or {}
+                if oidc.get("allowedAudiences") or oidc.get("jwksJson"):
+                    raise SetupError(
+                        f"The provider {name} names allowed audiences or signing keys of its "
+                        "own; remove them with gcloud iam workload-identity-pools providers "
+                        "update-oidc."
+                    )
+        registry: dict[str, Any] | None = None
+        registry_policy: dict[str, Any] = {}
+        nodes = False
+        if options.qualification:
+            nodes = gcloud.succeeds(
+                "iam",
+                "service-accounts",
+                "describe",
+                _account_email(NODES, project),
+                f"--project={project}",
+            )
+            # Fails like a missing repository while the Artifact Registry API is disabled.
+            registry = gcloud.optional_json(
+                "artifacts", "repositories", "describe", *self._registry()
+            )
+            if registry is not None:
+                registry_policy = (
+                    gcloud.json("artifacts", "repositories", "get-iam-policy", *self._registry())
+                    or {}
+                )
         survey = Survey(
             account=account,
             member=member,
@@ -646,9 +1009,87 @@ class Setup:
             bucket=bucket,
             keys=keys,
             zone_policy=zone_policy,
+            pool=pool,
+            providers=providers,
+            roles=roles,
+            registry=registry,
+            registry_policy=registry_policy,
+            nodes=nodes,
         )
         self._plan(survey)
         return survey
+
+    def _environments(self) -> list[str]:
+        """Return the GitHub environments whose tokens the pool accepts after the setup."""
+        options = self.options
+        return [
+            *([options.deployment] if options.deployment is not None else []),
+            *([QUALIFICATION_ENVIRONMENT] if options.qualification else []),
+        ]
+
+    def _roles(self) -> list[str]:
+        options = self.options
+        return [
+            *([DEPLOYMENT_ROLE] if options.deployment is not None else []),
+            *([QUALIFICATION_ROLE] if options.qualification else []),
+        ]
+
+    def _pool(self) -> list[str]:
+        return [DEPLOYMENT_POOL, "--location=global", f"--project={self.project}"]
+
+    def _provider(self, name: str) -> list[str]:
+        return [
+            name,
+            f"--workload-identity-pool={DEPLOYMENT_POOL}",
+            "--location=global",
+            f"--project={self.project}",
+        ]
+
+    def _registry(self) -> list[str]:
+        return [REGISTRY, f"--location={REGION}", f"--project={self.project}"]
+
+    def _principals(self, survey: Survey, environment: str) -> str:
+        """Return the identities of the pool that carry a GitHub environment."""
+        return (
+            f"principalSet://iam.googleapis.com/projects/{survey.number}/locations/global/"
+            f"workloadIdentityPools/{DEPLOYMENT_POOL}/attribute.environment/{environment}"
+        )
+
+    def _provider_resource(self, survey: Survey, environment: str) -> str:
+        return (
+            f"projects/{survey.number}/locations/global/workloadIdentityPools/"
+            f"{DEPLOYMENT_POOL}/providers/{provider_name(environment)}"
+        )
+
+    def _provider_current(self, survey: Survey, environment: str) -> bool:
+        """Return whether the provider accepts exactly the tokens of the environment."""
+        found = survey.providers.get(provider_name(environment)) or {}
+        return (
+            found.get("attributeCondition") == provider_condition(environment)
+            and found.get("attributeMapping") == PROVIDER_MAPPING
+            and (found.get("oidc") or {}).get("issuerUri") == GITHUB_ISSUER
+        )
+
+    def _role_current(self, survey: Survey, name: str) -> bool:
+        found = survey.roles.get(name) or {}
+        return sorted(found.get("includedPermissions", [])) == sorted(CONNECT_PERMISSIONS)
+
+    def _cleanup_current(self, survey: Survey) -> bool:
+        """Return whether the repository deletes images of any tag after 14 days.
+
+        The API answers with the action and the tag state in capitals and the age in seconds.
+        """
+        registry = survey.registry or {}
+        policy = (registry.get("cleanupPolicies") or {}).get(REGISTRY_CLEANUP) or {}
+        action = policy.get("action")
+        condition = policy.get("condition") or {}
+        return (
+            str((action or {}).get("type") if isinstance(action, dict) else action).upper()
+            == "DELETE"
+            and str(condition.get("tagState", "")).upper() == "ANY"
+            and condition.get("olderThan") in {"14d", "1209600s"}
+            and not registry.get("cleanupPolicyDryRun", False)
+        )
 
     def _keys(self) -> list[str]:
         return self.gcloud.output(
@@ -666,9 +1107,21 @@ class Setup:
         options, project = self.options, self.project
         limit = options.budget is not None
         backup = (BACKUP_SERVICE,) if options.backup else ()
+        deployment = options.deployment is not None
+        qualification = options.qualification
         wanted = [*BASE_APIS, *(LIMIT_APIS if limit else ()), *backup]
+        for api in [
+            *(DEPLOYMENT_APIS if deployment else ()),
+            *(QUALIFICATION_APIS if qualification else ()),
+        ]:
+            if api not in wanted:
+                wanted.append(api)
         survey.apis = [api for api in wanted if api not in survey.enabled]
         names = [OPERATOR, *((LIMIT, LIMIT_BUILD) if limit else ())]
+        if deployment:
+            names += [DEPLOYMENT, DEPLOYMENT_FUNCTION, DEPLOYMENT_BUILD]
+        if qualification:
+            names.append(QUALIFICATION)
         survey.new_accounts = [name for name in names if name not in survey.accounts]
         operator = f"serviceAccount:{self.operator}"
         grants = [Grant(operator, role) for role in OPERATOR_ROLES]
@@ -698,6 +1151,49 @@ class Setup:
             # projects created before April 2021 need this grant.
             agent = f"serviceAccount:service-{survey.number}@gcp-sa-pubsub.iam.gserviceaccount.com"
             account_grants.append((LIMIT, Grant(agent, TOKEN_CREATOR)))
+        if deployment:
+            grants.append(
+                Grant(
+                    f"serviceAccount:{_account_email(DEPLOYMENT_FUNCTION, project)}",
+                    f"projects/{project}/roles/{DEPLOYMENT_ROLE}",
+                )
+            )
+            grants.append(
+                Grant(
+                    f"serviceAccount:{_account_email(DEPLOYMENT_BUILD, project)}",
+                    "roles/cloudbuild.builds.builder",
+                )
+            )
+            # The tokens of the GitHub environment may act as the deployment identity.
+            account_grants.append(
+                (
+                    DEPLOYMENT,
+                    Grant(
+                        self._principals(survey, str(options.deployment)), WORKLOAD_IDENTITY_USER
+                    ),
+                )
+            )
+        if qualification:
+            identity = f"serviceAccount:{_account_email(QUALIFICATION, project)}"
+            grants.append(Grant(identity, f"projects/{project}/roles/{QUALIFICATION_ROLE}"))
+            # The tokens of the qualification's GitHub environment may act as its identity.
+            account_grants.append(
+                (
+                    QUALIFICATION,
+                    Grant(
+                        self._principals(survey, QUALIFICATION_ENVIRONMENT),
+                        WORKLOAD_IDENTITY_USER,
+                    ),
+                )
+            )
+            # The cluster's nodes pull the test images from this repository alone.
+            wanted_grants = [Grant(identity, REGISTRY_WRITER)]
+            if survey.nodes:
+                nodes = f"serviceAccount:{_account_email(NODES, project)}"
+                wanted_grants.append(Grant(nodes, REGISTRY_READER))
+            survey.registry_grants = [
+                grant for grant in wanted_grants if not _holds(survey.registry_policy, grant)
+            ]
         survey.account_grants = [
             (name, grant)
             for name, grant in account_grants
@@ -706,6 +1202,12 @@ class Setup:
         held = set(survey.caller_roles or [])
         if "roles/owner" not in held:
             needed = list(CALLER_LIMIT_ROLES) if limit else []
+            for role in [
+                *(CALLER_DEPLOYMENT_ROLES if deployment else ()),
+                *(CALLER_QUALIFICATION_ROLES if qualification else ()),
+            ]:
+                if role not in needed:
+                    needed.append(role)
             if survey.account_grants and not held.intersection(CALLER_ACCOUNT_ROLES):
                 needed.append(CALLER_ACCOUNT_ROLES[0])
             zone_grant_missing = options.dns_zone is not None and not _holds(
@@ -751,6 +1253,17 @@ class Setup:
             )
         else:
             out("Spend limit:       none")
+        if options.deployment is not None:
+            ref, caller = DEPLOYMENT_ENVIRONMENTS[options.deployment]
+            out(
+                f"Deployments:       from the GitHub environment {options.deployment} of "
+                f"{REPOSITORY}, by {DEPLOYMENT_WORKFLOW} from {caller} on {ref}"
+            )
+        if options.qualification:
+            out(
+                f"Qualification:     from the GitHub environment {QUALIFICATION_ENVIRONMENT} of "
+                f"{REPOSITORY}, by {QUALIFICATION_WORKFLOW} on {PUBLISHED_REF}"
+            )
         out("Changes:")
         changes = []
         if survey.apis:
@@ -790,6 +1303,43 @@ class Setup:
                 "create or update the alert channel, the budget and the spend limit function "
                 "where they are missing or differ"
             )
+        if self._environments() and not survey.pool:
+            changes.append(f"create the workload identity pool {DEPLOYMENT_POOL}")
+        for environment in self._environments():
+            if not self._provider_current(survey, environment):
+                name = provider_name(environment)
+                verb = "create" if survey.providers.get(name) is None else "update"
+                changes.append(
+                    f"{verb} the provider {name} of the pool for tokens of "
+                    f"{GITHUB_ISSUER} with the condition {provider_condition(environment)}"
+                )
+        for name in self._roles():
+            if not self._role_current(survey, name):
+                verb = "create" if survey.roles.get(name) is None else "update"
+                changes.append(f"{verb} the role {name} with {' and '.join(CONNECT_PERMISSIONS)}")
+        if options.qualification:
+            if survey.registry is None:
+                changes.append(
+                    f"create the Docker repository {REGISTRY} of Artifact Registry in {REGION}"
+                )
+            if not self._cleanup_current(survey):
+                changes.append(
+                    f"let the repository {REGISTRY} delete images 14 days after they were pushed"
+                )
+            changes.extend(
+                f"grant {grant.describe()} on the repository {REGISTRY}"
+                for grant in survey.registry_grants
+            )
+            if not survey.nodes:
+                changes.append(
+                    f"grant no role to the nodes: {_account_email(NODES, self.project)} does not "
+                    "exist; deploy the cluster and run the setup again"
+                )
+        if options.deployment is not None:
+            changes.append(
+                f"deploy the function {DEPLOYMENT} where it is missing or differs, and let only "
+                f"{_account_email(DEPLOYMENT, self.project)} invoke it"
+            )
         if options.encrypt_to is not None:
             if survey.keys and not options.new_key:
                 changes.append("keep the existing service account key; write no key file")
@@ -805,25 +1355,22 @@ class Setup:
     # Steps, after the confirmation.
 
     def _grant(self, grant: Grant) -> None:
-        # A new service account can take a moment to become visible to IAM.
-        self.gcloud.retry(
-            6, 10, "projects", "add-iam-policy-binding", self.project, *grant.command()
-        )
+        self.gcloud.output("projects", "add-iam-policy-binding", self.project, *grant.command())
+        self.gcloud.changed()
         self.out(f"Granted {grant.describe()}.")
 
-    def _grant_on_account(self, name: str, grant: Grant) -> None:
-        # IAM can take a minute to apply a new grant to the caller.
+    def _grant_on_account(self, name: str, grant: Grant, limit: int | None = None) -> None:
         email = _account_email(name, self.project)
-        self.gcloud.retry(
-            6,
-            10,
+        self.gcloud.output(
             "iam",
             "service-accounts",
             "add-iam-policy-binding",
             email,
             f"--project={self.project}",
             *grant.command(),
+            limit=limit,
         )
+        self.gcloud.changed()
         self.out(f"Granted {grant.describe()} on {email}.")
 
     def _grant_on_zone(self, grant: Grant) -> None:
@@ -831,13 +1378,12 @@ class Setup:
         zone = self.options.dns_zone
         assert zone is not None
         location = f"--project={self.project}"
-        for attempt in range(6):
-            if attempt:
-                self.gcloud.sleep(10)
+        conflicts = 0
+        while True:
             policy = self.gcloud.json("dns", "managed-zones", "get-iam-policy", zone, location)
             policy = policy or {}
             if _holds(policy, grant):
-                break
+                return
             bindings = policy.setdefault("bindings", [])
             binding = next(
                 (
@@ -866,10 +1412,17 @@ class Setup:
                 )
             if result.returncode == 0:
                 break
-        else:
-            raise SetupError(
-                f"gcloud dns managed-zones set-iam-policy failed: {result.stderr.strip()}"
-            )
+            what = "gcloud dns managed-zones set-iam-policy"
+            if "ABORTED" in result.stderr and conflicts < 5:
+                conflicts += 1
+                self.out(
+                    f"The IAM policy of the managed zone {zone} changed concurrently; "
+                    "trying again in 10 seconds."
+                )
+                self.gcloud.sleep(10)
+            elif not self.gcloud.wait(what, result.stderr):
+                raise SetupError(f"{what} failed: {result.stderr.strip()}")
+        self.gcloud.changed()
         self.out(f"Granted {grant.describe()} on the managed zone {zone}.")
 
     def _create_account(self, name: str) -> None:
@@ -881,22 +1434,40 @@ class Setup:
             f"--project={self.project}",
             f"--display-name={ACCOUNT_NAMES[name]}",
         )
+        self.gcloud.changed()
         self.out(f"Created the service account {_account_email(name, self.project)}.")
 
-    def _is_limit_member(self, member: str) -> bool:
+    def _is_member(self, member: str, *names: str) -> bool:
         return member.lower() in {
-            f"serviceaccount:{_account_email(name, self.project)}" for name in (LIMIT, LIMIT_BUILD)
+            f"serviceaccount:{_account_email(name, self.project)}" for name in names
         }
+
+    def _is_limit_member(self, member: str) -> bool:
+        return self._is_member(member, LIMIT, LIMIT_BUILD)
+
+    def _is_deployment_member(self, member: str) -> bool:
+        return self._is_member(member, DEPLOYMENT, DEPLOYMENT_FUNCTION, DEPLOYMENT_BUILD)
+
+    def _is_qualification_member(self, member: str) -> bool:
+        return self._is_member(member, QUALIFICATION)
 
     def prepare(self, survey: Survey) -> None:
         """Enable the APIs, create the operator, grant its roles and create the bucket."""
         if survey.apis:
             self.gcloud.output("services", "enable", f"--project={self.project}", *survey.apis)
+            # A newly enabled API refuses calls for a while.
+            self.gcloud.changed()
             self.out(f"Enabled {' '.join(survey.apis)}.")
         if OPERATOR in survey.new_accounts:
             self._create_account(OPERATOR)
+        # The accounts of the spend limit, of deployments and of the qualification receive
+        # their roles in the steps that create them.
         for grant in survey.project_grants:
-            if not self._is_limit_member(grant.member):
+            if not (
+                self._is_limit_member(grant.member)
+                or self._is_deployment_member(grant.member)
+                or self._is_qualification_member(grant.member)
+            ):
                 self._grant(grant)
         for name, grant in survey.account_grants:
             if name == OPERATOR:
@@ -913,6 +1484,7 @@ class Setup:
                 f"--role={grant.role}",
                 "--all",
             )
+            self.gcloud.changed()
             self.out(f"Removed {grant.role} of {grant.member} on the project.")
         if survey.bucket is None:
             self.gcloud.output(
@@ -943,7 +1515,9 @@ class Setup:
         channel: str | None = None
         channel_error: SetupError | None = None
         try:
-            channel = self._alert_channel(email)
+            channel = self._settled(
+                "setting up the alert channel", lambda: self._alert_channel(email)
+            )
             self.out(f"Alert emails go to {email}.")
         except SetupError as error:
             channel_error = error
@@ -954,7 +1528,10 @@ class Setup:
                 self.out("The budget was not accepted yet; trying again in 30 seconds.")
                 gcloud.sleep(30)
             try:
-                self._set_budget(survey, amount, channel, channel_error)
+                self._settled(
+                    "setting up the budget",
+                    lambda: self._set_budget(survey, amount, channel, channel_error),
+                )
                 self.budget_ok = True
                 break
             except BudgetError as error:
@@ -965,6 +1542,20 @@ class Setup:
         if not self.budget_ok:
             self.out(f"{failure}\nThe budget could not be set up; continuing with the rest.")
         self._deploy_function(survey)
+
+    def _settled[T](self, what: str, call: Callable[[], T]) -> T:
+        """Return the answer of REST calls, retrying a refusal that a change may cause.
+
+        REST calls bypass gcloud, so an API that the run enabled can still answer 403 or
+        404. After a change, `call` is repeated with the waits of gcloud commands, from
+        the same time since the last change.
+        """
+        while True:
+            try:
+                return call()
+            except ApiError as error:
+                if error.status not in (403, 404) or not self.gcloud.wait(what, None):
+                    raise
 
     def _alert_channel(self, email: str) -> str:
         url = f"https://monitoring.googleapis.com/v3/projects/{self.project}/notificationChannels"
@@ -1040,7 +1631,7 @@ class Setup:
             self.out(f'The budget "{name}" of {amount} USD is current.')
 
     def _deploy_function(self, survey: Survey) -> None:
-        gcloud, project = self.gcloud, self.project
+        project = self.project
         for name in (LIMIT, LIMIT_BUILD):
             if name in survey.new_accounts:
                 self._create_account(name)
@@ -1050,49 +1641,265 @@ class Setup:
         for name, grant in survey.account_grants:
             if name == LIMIT:
                 try:
-                    self._grant_on_account(name, grant)
+                    # Projects created after April 2021 have no such agent and do not
+                    # need this binding, so the setup waits only briefly for it.
+                    self._grant_on_account(name, grant, limit=AGENT_LIMIT)
                 except SetupError as error:
-                    # Projects created after April 2021 do not need this binding.
                     self.out(f"{error}\nThe Pub/Sub service agent binding was not added.")
+        self.deployed = self._deploy(
+            LIMIT,
+            "spend limit function",
+            LIMIT_FILES,
+            lambda source: _deploy_arguments(project, source),
+        )
+        if not self.deployed:
+            self.out("The spend limit function was not deployed; continuing with the rest.")
+
+    def _function(self, name: str) -> dict[str, Any] | None:
+        found: dict[str, Any] | None = self.gcloud.optional_json(
+            "functions",
+            "describe",
+            name,
+            "--gen2",
+            f"--project={self.project}",
+            f"--region={REGION}",
+        )
+        return found
+
+    def _deploy(
+        self,
+        name: str,
+        title: str,
+        files: Mapping[str, Path],
+        arguments: Callable[[Path], list[str]],
+    ) -> bool:
+        """Deploy a function from its files unless the deployed one is current.
+
+        A label on the function holds a digest of the files and the deployment's
+        arguments. Return whether the function is deployed and current.
+        """
+        gcloud = self.gcloud
         with TemporaryDirectory() as work:
             source = Path(work) / "function"
             source.mkdir()
-            for name in FUNCTION_FILES:
-                shutil.copyfile(FUNCTION_SOURCE / name, source / name)
-            arguments = _deploy_arguments(project, source)
+            for deployed_name, path in files.items():
+                shutil.copyfile(path, source / deployed_name)
             # The temporary path differs on every run, so the label leaves it out.
-            label = _function_hash(_deploy_arguments(project, Path("function")))
-            current = gcloud.optional_json(
-                "functions",
-                "describe",
-                LIMIT,
-                "--gen2",
-                f"--project={project}",
-                f"--region={REGION}",
-            )
+            label = _function_hash(files, arguments(Path("function")))
+            current = self._function(name)
             if (
                 current
                 and current.get("labels", {}).get(SOURCE_LABEL) == label
                 and current.get("state") == "ACTIVE"
             ):
-                self.deployed = True
-                self.out("The spend limit function is current.")
-                return
-            self.out("Deploying the spend limit function.")
-            # New service accounts and roles can take a minute to reach the build and
-            # trigger services.
-            result = Result(1, "", "")
-            for attempt in range(3):
-                if attempt:
-                    self.out("The deployment did not succeed yet; trying again in a minute.")
-                    gcloud.sleep(60)
-                result = gcloud.call(*arguments, f"--update-labels={SOURCE_LABEL}={label}")
+                self.out(f"The {title} is current.")
+                return True
+            self.out(f"Deploying the {title}.")
+            # New service accounts and roles can take minutes to reach the build and
+            # trigger services, so after a change in the run every failure is retried
+            # until it has settled; otherwise three attempts are made. A command that
+            # ran out of time is not repeated.
+            # An attempt that started within the settling time is tried again, so a
+            # change that Google applies late in it is still found.
+            attempt = 0
+            while True:
+                attempt += 1
+                started = gcloud.waited
+                result = gcloud.call(*arguments(source), f"--update-labels={SOURCE_LABEL}={label}")
                 if result.returncode == 0:
-                    self.deployed = True
-                    self.out("Spend limit function deployed.")
-                    return
-            self.out(result.stderr.strip())
-            self.out("The spend limit function was not deployed; continuing with the rest.")
+                    gcloud.changed()
+                    self.out(f"{title[0].upper()}{title[1:]} deployed.")
+                    return True
+                if error := result.stderr.strip():
+                    self.out(error)
+                if result.returncode == 124:
+                    return False
+                if gcloud.wait(f"deploying the {title}", None, pause=60, started=started):
+                    continue
+                if attempt >= 3:
+                    return False
+                self.out("The deployment did not succeed yet; trying again in a minute.")
+                gcloud.sleep(60)
+
+    def federation(self, survey: Survey) -> None:
+        """Set up the pool, a provider for each GitHub environment, and the custom roles."""
+        gcloud, project = self.gcloud, self.project
+        if not survey.pool:
+            gcloud.output(
+                "iam",
+                "workload-identity-pools",
+                "create",
+                *self._pool(),
+                "--display-name=GitHub Actions",
+            )
+            gcloud.changed()
+            self.out(f"Created the workload identity pool {DEPLOYMENT_POOL}.")
+        for environment in self._environments():
+            if self._provider_current(survey, environment):
+                continue
+            name = provider_name(environment)
+            verb = "create-oidc" if survey.providers.get(name) is None else "update-oidc"
+            mapping = ",".join(f"{key}={value}" for key, value in PROVIDER_MAPPING.items())
+            gcloud.output(
+                "iam",
+                "workload-identity-pools",
+                "providers",
+                verb,
+                *self._provider(name),
+                # Without audiences of its own, the provider accepts only tokens that
+                # were requested for its resource name.
+                f"--issuer-uri={GITHUB_ISSUER}",
+                f"--attribute-mapping={mapping}",
+                f"--attribute-condition={provider_condition(environment)}",
+            )
+            gcloud.changed()
+            self.out(f"The provider {name} accepts tokens of {environment}.")
+        for name in self._roles():
+            if self._role_current(survey, name):
+                continue
+            verb = "create" if survey.roles.get(name) is None else "update"
+            gcloud.output(
+                "iam",
+                "roles",
+                verb,
+                name,
+                f"--project={project}",
+                f"--title={ROLE_TITLES[name]}",
+                f"--permissions={','.join(CONNECT_PERMISSIONS)}",
+                "--stage=GA",
+                "--quiet",
+            )
+            gcloud.changed()
+            self.out(f"The role {name} holds {' and '.join(CONNECT_PERMISSIONS)}.")
+
+    def deployment(self, survey: Survey) -> None:
+        """Set up the identities and the deployment function."""
+        project, environment = self.project, self.options.deployment
+        assert environment is not None
+        for name in (DEPLOYMENT, DEPLOYMENT_FUNCTION, DEPLOYMENT_BUILD):
+            if name in survey.new_accounts:
+                self._create_account(name)
+        for grant in survey.project_grants:
+            if self._is_deployment_member(grant.member):
+                self._grant(grant)
+        for name, grant in survey.account_grants:
+            if name == DEPLOYMENT:
+                self._grant_on_account(name, grant)
+        if not self._deploy(
+            DEPLOYMENT,
+            "deployment function",
+            DEPLOYMENT_FILES,
+            lambda source: _deployment_arguments(project, environment, source),
+        ):
+            self.out("The deployment function was not deployed.")
+            return
+        self._only_invoker()
+        url = str(((self._function(DEPLOYMENT) or {}).get("serviceConfig") or {}).get("uri") or "")
+        if not url.startswith("https://"):
+            self.out("The deployment function reports no address.")
+            return
+        self.deployment_ready = True
+        self.out(f"Variables of the GitHub environment {environment}:")
+        self.out(f"  WORKLOAD_IDENTITY_PROVIDER={self._provider_resource(survey, environment)}")
+        self.out(f"  DEPLOYMENT_SERVICE_ACCOUNT={_account_email(DEPLOYMENT, project)}")
+        self.out(f"  DEPLOYMENT_FUNCTION_URL={url}")
+
+    def qualification(self, survey: Survey) -> None:
+        """Set up the qualification identity and its registry, and print the variables."""
+        gcloud, project = self.gcloud, self.project
+        if QUALIFICATION in survey.new_accounts:
+            self._create_account(QUALIFICATION)
+        for grant in survey.project_grants:
+            if self._is_qualification_member(grant.member):
+                self._grant(grant)
+        for name, grant in survey.account_grants:
+            if name == QUALIFICATION:
+                self._grant_on_account(name, grant)
+        if survey.registry is None:
+            gcloud.output(
+                "artifacts",
+                "repositories",
+                "create",
+                *self._registry(),
+                "--repository-format=docker",
+                "--description=Test images of the Heartwood GKE qualification",
+            )
+            gcloud.changed()
+            self.out(f"Created the repository {REGISTRY} in {REGION}.")
+        if not self._cleanup_current(survey):
+            with TemporaryDirectory() as directory:
+                path = Path(directory) / "policies.json"
+                path.write_text(json.dumps(REGISTRY_POLICIES))
+                gcloud.output(
+                    "artifacts",
+                    "repositories",
+                    "set-cleanup-policies",
+                    *self._registry(),
+                    f"--policy={path}",
+                    "--no-dry-run",
+                )
+            gcloud.changed()
+            self.out(f"The repository {REGISTRY} deletes images 14 days after they were pushed.")
+        for grant in survey.registry_grants:
+            gcloud.output(
+                "artifacts",
+                "repositories",
+                "add-iam-policy-binding",
+                *self._registry(),
+                f"--member={grant.member}",
+                f"--role={grant.role}",
+            )
+            gcloud.changed()
+            self.out(f"Granted {grant.describe()} on the repository {REGISTRY}.")
+        self.qualification_signin = True
+        self.qualification_ready = survey.nodes
+        self.out(f"Variables of the GitHub environment {QUALIFICATION_ENVIRONMENT}:")
+        self.out(
+            "  WORKLOAD_IDENTITY_PROVIDER="
+            + self._provider_resource(survey, QUALIFICATION_ENVIRONMENT)
+        )
+        self.out(f"  QUALIFICATION_SERVICE_ACCOUNT={_account_email(QUALIFICATION, project)}")
+        self.out(f"  QUALIFICATION_REGISTRY={REGION}-docker.pkg.dev/{project}/{REGISTRY}")
+        self.out(f"  GKE_PROJECT={project}")
+        self.out(f"  GKE_LOCATION={CLUSTER_LOCATION}")
+        self.out(f"  GKE_CLUSTER={CLUSTER}")
+
+    def _only_invoker(self) -> None:
+        """Leave the deployment identity as the only invoker in the function's own policy.
+
+        A member with an invoker role on the whole project, such as the spend limit
+        function's account, is not in this policy and can still call the function.
+        """
+        service = [DEPLOYMENT, f"--region={REGION}", f"--project={self.project}"]
+        invoker = f"serviceAccount:{_account_email(DEPLOYMENT, self.project)}"
+        policy = self.gcloud.json("run", "services", "get-iam-policy", *service) or {}
+        members = {
+            member
+            for binding in policy.get("bindings", [])
+            if binding.get("role") == INVOKER
+            for member in binding.get("members", [])
+        }
+        for member in sorted(members - {invoker}):
+            self.gcloud.output(
+                "run",
+                "services",
+                "remove-iam-policy-binding",
+                *service,
+                f"--member={member}",
+                f"--role={INVOKER}",
+            )
+            self.out(f"Removed {INVOKER} of {member} on the function {DEPLOYMENT}.")
+        if invoker not in members:
+            self.gcloud.output(
+                "run",
+                "services",
+                "add-iam-policy-binding",
+                *service,
+                f"--member={invoker}",
+                f"--role={INVOKER}",
+            )
+            self.gcloud.changed()
+            self.out(f"Granted {INVOKER} to {invoker} on the function {DEPLOYMENT}.")
 
     def _delete_keys(self, keys: Iterable[str]) -> None:
         for key in keys:
@@ -1133,15 +1940,21 @@ class Setup:
             return
         with TemporaryDirectory() as work:
             plain, encrypted = Path(work) / "key.json", Path(work) / "key.pem"
-            result = gcloud.call(
-                "iam",
-                "service-accounts",
-                "keys",
-                "create",
-                str(plain),
-                f"--iam-account={self.operator}",
-                f"--project={self.project}",
-            )
+            while True:
+                result = gcloud.call(
+                    "iam",
+                    "service-accounts",
+                    "keys",
+                    "create",
+                    str(plain),
+                    f"--iam-account={self.operator}",
+                    f"--project={self.project}",
+                )
+                # A new operator account can be refused or not found for a while.
+                if result.returncode == 0 or not gcloud.wait(
+                    "gcloud iam service-accounts keys create", result.stderr
+                ):
+                    break
             if result.returncode != 0:
                 raise SetupError(
                     f"Key creation failed: {result.stderr.strip()}\n"
@@ -1225,6 +2038,12 @@ class Setup:
             self.prepare(survey)
             if self.options.budget is not None:
                 self.spend_limit(survey)
+            if self._environments():
+                self.federation(survey)
+            if self.options.deployment is not None:
+                self.deployment(survey)
+            if self.options.qualification:
+                self.qualification(survey)
             if self.options.encrypt_to is not None:
                 self.encrypted_key(survey)
             self.show_access()
@@ -1242,6 +2061,32 @@ class Setup:
         else:
             self.out("The spend limit is NOT active; the command can be run again.")
             status = 1
+        if self.options.deployment is not None:
+            if self.deployment_ready:
+                self.out(
+                    f"The deployment function for the environment {self.options.deployment} "
+                    "is deployed."
+                )
+            else:
+                self.out("The deployment function is NOT deployed; the command can be run again.")
+                status = 1
+        if self.options.qualification:
+            if self.qualification_ready:
+                self.out(f"The environment {QUALIFICATION_ENVIRONMENT} can sign in to the project.")
+            elif self.qualification_signin:
+                self.out(
+                    f"The environment {QUALIFICATION_ENVIRONMENT} can sign in to the project, but "
+                    f"the cluster's nodes can NOT pull from {REGISTRY}: "
+                    f"{_account_email(NODES, self.project)} does not exist; deploy the cluster "
+                    "and run the command again."
+                )
+                status = 1
+            else:
+                self.out(
+                    f"The environment {QUALIFICATION_ENVIRONMENT} can NOT sign in to the project; "
+                    "the command can be run again."
+                )
+                status = 1
         return status
 
 
@@ -1654,6 +2499,19 @@ def parse(argv: Iterable[str] | None = None) -> argparse.Namespace:
         help="Cloud DNS managed zone of the platform's records, administered by the operator",
     )
     setup.add_argument(
+        "--deployment",
+        choices=sorted(DEPLOYMENT_ENVIRONMENTS),
+        metavar="ENVIRONMENT",
+        help="prepare deployments from the GitHub environment of this name: "
+        + ", ".join(sorted(DEPLOYMENT_ENVIRONMENTS)),
+    )
+    setup.add_argument(
+        "--qualification",
+        action="store_true",
+        help="prepare the GKE qualification from the GitHub environment "
+        + QUALIFICATION_ENVIRONMENT,
+    )
+    setup.add_argument(
         "--encrypt-to",
         type=Path,
         metavar="CERTIFICATE",
@@ -1684,6 +2542,9 @@ def parse(argv: Iterable[str] | None = None) -> argparse.Namespace:
 def main(argv: Iterable[str] | None = None) -> int:
     """Run the command named on the command line."""
     arguments = parse(argv)
+    # Progress lines appear at once also when the output is piped.
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(line_buffering=True)
     gcloud = Gcloud(run_command)
     try:
         api = google_api(arguments.project, gcloud)
@@ -1695,6 +2556,8 @@ def main(argv: Iterable[str] | None = None) -> int:
             alert_email=arguments.alert_email,
             dns_zone=arguments.dns_zone,
             backup=arguments.backup,
+            deployment=arguments.deployment,
+            qualification=arguments.qualification,
             encrypt_to=arguments.encrypt_to,
             output=arguments.output,
             new_key=arguments.new_key,

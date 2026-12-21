@@ -465,6 +465,11 @@ class Registry:
             row = connection.execute("SELECT 1 FROM project WHERE id = ?", (project,)).fetchone()
         return row is not None
 
+    def project_ids(self) -> list[str]:
+        """Return the identifiers of all projects."""
+        with self._transaction() as connection:
+            return [row[0] for row in connection.execute("SELECT id FROM project ORDER BY id")]
+
     def projects_of(self, subject: str) -> list[Project]:
         """Return the projects that a subject is a member of."""
         with self._transaction() as connection:

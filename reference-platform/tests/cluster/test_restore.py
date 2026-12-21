@@ -27,9 +27,12 @@ a new worker key that carries the spending of the earlier key, shows the interru
 turn, and does not dispatch the approved action again. The job ended as failed, settled
 for no more than its run time limit.
 
-With --restore-stores-only, the verify phase checks only that every store is readable,
-the claims have their names and sign-in works, for a restore from a backup that was taken
-at another time than the record, such as a scheduled one.
+With --restore-stores-only, for a restore from a backup that was taken at another time
+than the record, such as a scheduled one, the verify phase checks that every store is
+readable, the claims have their names and sign-in works. When that backup holds the
+running researcher's conversation, it also launches the session and checks that each
+worker attempt of the journal ends revoked: one that ran at the backup is revoked with the
+restore record, and a turn it left open reads as interrupted.
 """
 
 from __future__ import annotations
@@ -450,6 +453,83 @@ def test_verify_the_session_shows_the_interrupted_turn_on_its_journal(
     (action,) = [item for item in projection["actions"] if item["groupId"] == saved["group"]]
     assert (action["decision"], action["state"]) == ("approved", "outcome-unknown")
     assert projection["availableCommands"] == []
+
+
+@pytest.fixture(scope="module")
+def scheduled(record: dict[str, Any], request: pytest.FixtureRequest) -> dict[str, Any]:
+    """The record, for the checks of a backup taken at another time than the record."""
+    if not _option(request, "--restore-stores-only"):
+        pytest.skip("the backup was taken right after the seed")
+    return record
+
+
+def test_verify_a_turn_that_ran_at_a_scheduled_backup_reads_as_interrupted(
+    scheduled: dict[str, Any], snapshot: state.Snapshot, cluster: Cluster, pod: str
+) -> None:
+    del snapshot
+    server = _server(cluster, pod, _RESEARCHER, scheduled["running"])
+    if _session_state(server) != "stopped":
+        pytest.skip("the backup holds no session of the running researcher")
+    try:
+        server.start()
+        status, _ = server.api("GET", f"/sessions/{server.conversation}/events")
+        if status == 404:
+            pytest.skip("the backup holds no journal of the running conversation")
+
+        def settled() -> tuple[list[dict[str, Any]], dict[str, Any]] | None:
+            events, projection = server.snapshot()
+            attempts = events_of(events, "worker_attempt.recorded")
+            done = not attempts or attempts[-1]["payload"]["phase"] == "revoked"
+            return (events, projection) if done else None
+
+        # The gateway revokes, as its first act, every attempt that ran in the earlier cluster.
+        events, projection = poll("the revocation of the earlier workers", settled, timeout=300)
+        attempts = events_of(events, "worker_attempt.recorded")
+        if not attempts:
+            pytest.skip("the conversation ran no worker before the backup")
+        removed = [
+            index
+            for index, event in enumerate(events)
+            if event["kind"] == "worker_attempt.recorded"
+            and (event["payload"].get("revocation") or {}).get("outcome") == "control-plane-removed"
+        ]
+        if not removed:
+            # The journal held no unrevoked attempt of the earlier cluster.
+            return
+        # Each restore from a backup that holds the attempt unrevoked records one removal.
+        at = removed[-1]
+        revoked = events[at]["payload"]
+        assert revoked["revocation"]["removal"]["reason"] == "restored-from-backup"
+        assert revoked["revocation"]["control_plane"] != revoked["intent"]["control_plane"]
+        # No worker started after the revocation, since no command was sent.
+        assert not [
+            item
+            for item in events_of(events[at:], "worker_attempt.recorded")
+            if item["payload"]["phase"] == "prepared"
+        ]
+        lifecycle = [
+            item["payload"].get("status")
+            for item in events_of(events[:at], "agent.lifecycle.updated")
+        ]
+        if lifecycle and lifecycle[-1] in ("running", "waiting-for-confirmation"):
+            # The removed worker left its turn open: it reads as interrupted, its approved
+            # actions without a result have an unknown outcome, and nothing is offered.
+            assert projection["lifecycle"]["status"] == "error"
+            assert projection["researcherNotice"]["code"] == "worker-replacement-unavailable"
+            assert projection["availableCommands"] == []
+            for action in projection["actions"]:
+                if action["decision"] == "approved" and action["state"] not in (
+                    "succeeded",
+                    "failed",
+                ):
+                    assert action["state"] == "outcome-unknown", action
+            poll(
+                "the absence of a worker of the interrupted conversation",
+                lambda: not _worker_pods(cluster, server.session),
+                timeout=300,
+            )
+    finally:
+        server.remove()
 
 
 def test_verify_the_approved_command_does_not_run_again(

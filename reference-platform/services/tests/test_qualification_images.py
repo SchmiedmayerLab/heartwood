@@ -68,6 +68,9 @@ def observed(
         return digest
 
     for name, item in record["images"].items():
+        if name == "deployment":
+            # The rollout image is no workload of the chart, so no stage observes it.
+            continue
         media = "application/vnd.oci.image.manifest.v1+json"
         child = blob({"schemaVersion": 2, "mediaType": media, "config": {"digest": item["digest"]}})
         item["digest"] = blob(

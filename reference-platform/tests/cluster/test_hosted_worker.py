@@ -329,7 +329,8 @@ def test_a_rotated_key_fails_the_attached_worker_and_reaches_the_next_one(
     )
     assert status == 200, answer
     assert answer == {"session": demo.session}
-    assert secret(cluster, SESSIONS, account, "model-discovery-key") != discovery
+    rotated = secret(cluster, SESSIONS, account, "model-discovery-key") != discovery
+    assert rotated, "the gateway's model discovery key was not rotated"
 
     before = len(demo.events())
     demo.command("chat", {"prompt": "Record the synthetic value after the rotation."})

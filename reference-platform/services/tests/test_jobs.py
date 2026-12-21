@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import logging
 import sqlite3
 import threading
 from collections.abc import Callable, Iterator
@@ -25,7 +26,8 @@ import pytest
 from fakes import SigningKey
 from heartwood_platform.common.tokens import ResearcherTokens
 from heartwood_platform.control.budgets import Allocation
-from heartwood_platform.jobs.app import MCP_PATH, create_jobs_app
+from heartwood_platform.jobs import app
+from heartwood_platform.jobs.app import MCP_PATH, UNAVAILABLE, create_jobs_app
 from heartwood_platform.jobs.objects import DRS_ID, ObjectNotFoundError
 from heartwood_platform.jobs.platform import (
     BudgetAmount,
@@ -437,6 +439,64 @@ def test_calls_for_another_project_or_without_membership_are_refused(
     ):
         assert message in service.error(client, tool, arguments, headers=service.headers(**headers))
     assert all(not executor.tasks for executor in service.executors.values())
+
+
+def test_an_unavailable_control_service_is_logged_by_name(
+    jobs: tuple[Jobs, TestClient],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    service, client = jobs
+
+    def unavailable(*_: object) -> str:
+        request = httpx.Request("POST", "https://control.test/v1/projects/demo/launch-context")
+        raise httpx.HTTPStatusError(
+            "bad gateway", request=request, response=httpx.Response(502, request=request)
+        )
+
+    monkeypatch.setattr(FakeContexts, "context", unavailable)
+    with caplog.at_level(logging.WARNING, logger=app.__name__):
+        assert service.error(client, "describe_operations", {"project_id": "demo"}) == UNAVAILABLE
+    assert [record.getMessage() for record in caplog.records if record.name == app.__name__] == [
+        "the control service is unavailable: HTTPStatusError with HTTP status 502"
+    ]
+
+
+def test_an_unavailable_store_is_logged_by_host_without_its_presigned_url(
+    jobs: tuple[Jobs, TestClient],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    service, client = jobs
+
+    def unavailable(*_: object) -> str:
+        request = httpx.Request("HEAD", "https://store.example.test/demo/x?X-Amz-Signature=sig")
+        raise httpx.ReadTimeout("no reply", request=request)
+
+    monkeypatch.setattr(service.objects, "input_url", unavailable)
+    with caplog.at_level(logging.WARNING, logger=app.__name__):
+        assert service.error(client, "create_task", task()) == UNAVAILABLE
+    assert [record.getMessage() for record in caplog.records if record.name == app.__name__] == [
+        "the component at store.example.test is unavailable: ReadTimeout"
+    ]
+
+
+def test_an_unavailable_component_without_a_request_is_logged_as_such(
+    jobs: tuple[Jobs, TestClient],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    service, client = jobs
+
+    def unavailable(*_: object) -> str:
+        raise httpx.DecodingError("invalid reply")
+
+    monkeypatch.setattr(service.objects, "input_url", unavailable)
+    with caplog.at_level(logging.WARNING, logger=app.__name__):
+        assert service.error(client, "create_task", task()) == UNAVAILABLE
+    assert [record.getMessage() for record in caplog.records if record.name == app.__name__] == [
+        "a platform component is unavailable: DecodingError"
+    ]
 
 
 @pytest.mark.parametrize(

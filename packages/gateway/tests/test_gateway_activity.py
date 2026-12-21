@@ -20,6 +20,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from pydantic import ValidationError
 
 from heartwood.audit import prepare_audit_event
 from heartwood.core_adapter import (
@@ -99,9 +100,13 @@ def _drain(idle: int = 0, review: int | None = None) -> GatewayDrainRequest:
     # Test-only: an idle limit of zero, which a request cannot carry, checks activity alone.
     return GatewayDrainRequest.model_construct(
         schema_version="heartwood.gateway-drain-request.v1",
+        purpose="idle",
         idle_limit_seconds=idle,
         review_limit_seconds=review,
     )
+
+
+_UPDATE = GatewayDrainRequest(schema_version="heartwood.gateway-drain-request.v1", purpose="update")
 
 
 def _with_clock(gateway: SessionGateway) -> _Clock:
@@ -191,6 +196,62 @@ def test_a_running_turn_keeps_idle_at_zero_and_the_gateway_busy(tmp_path: Path) 
         assert gateway.activity().running_turns == 0
     finally:
         gateway.stop()
+
+
+def test_a_running_turn_keeps_the_gateway_busy_through_an_update_drain(tmp_path: Path) -> None:
+    gateway = _running_gateway(tmp_path)
+    try:
+        gateway.handle(_command(CommandKind.CHAT, prompt=_PROMPT))
+        result = gateway.drain(_UPDATE, reopen_after=60)
+        assert (result.status, result.reasons) == ("busy", ("agent-turn",))
+        assert gateway.activity().admission == "open"
+        gateway.handle(_command(CommandKind.PAUSE))
+        assert gateway.drain(_UPDATE, reopen_after=60).status == "drained"
+    finally:
+        gateway.stop()
+
+
+def test_an_update_drain_ignores_reviews_event_streams_and_recent_activity(
+    gateway: SessionGateway,
+) -> None:
+    _with_clock(gateway)
+    # A command a moment ago, an open review and an open event stream.
+    gateway.handle(_command(CommandKind.CHAT, prompt=_PROMPT))
+    stream = gateway.websocket(session_id="session-1")
+    report = gateway.activity()
+    assert (report.open_reviews, report.client_connections) == (1, 1)
+    assert set(gateway.drain(_drain(idle=_HOUR), reopen_after=60).reasons) == {
+        "review",
+        "client-connection",
+    }
+
+    drained = gateway.drain(_UPDATE, reopen_after=60)
+
+    assert drained.status == "drained"
+    with pytest.raises(GatewayDrainedError):
+        gateway.handle(_command(CommandKind.CHAT, number=1, prompt="Plan"))
+    # The review stays in the session journal for the next launch.
+    assert gateway.session_projection(session_id="session-1").pending_approval is not None
+    stream.close()
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"idle_limit_seconds": 60},
+        {"purpose": "idle"},
+        {"purpose": "update", "idle_limit_seconds": 60},
+        {"purpose": "update", "review_limit_seconds": 60},
+        {"purpose": "restart", "idle_limit_seconds": 60},
+    ],
+)
+def test_a_drain_request_names_exactly_the_limits_of_its_purpose(
+    fields: dict[str, object],
+) -> None:
+    with pytest.raises(ValidationError):
+        GatewayDrainRequest.model_validate(
+            {"schema_version": "heartwood.gateway-drain-request.v1", **fields}
+        )
 
 
 def test_an_open_review_keeps_the_gateway_busy_until_the_review_limit(
@@ -369,6 +430,7 @@ def test_review_age_uses_confirmation_time_when_replaying_an_unserved_session(
     assert report.idle_seconds == 0
     limit = GatewayDrainRequest(
         schema_version="heartwood.gateway-drain-request.v1",
+        purpose="idle",
         idle_limit_seconds=1,
         review_limit_seconds=60,
     )
@@ -923,6 +985,7 @@ def test_submitting_and_unknown_outside_operations_keep_the_gateway_busy(
                 try:
                     submitting = reader.activity()
                     submitting_drain = reader.drain(_drain(review=0), reopen_after=60)
+                    submitting_update = reader.drain(_UPDATE, reopen_after=60)
                 finally:
                     reader.stop()
             finally:
@@ -931,6 +994,7 @@ def test_submitting_and_unknown_outside_operations_keep_the_gateway_busy(
         assert review.phase() == "unknown"
         unknown = review.gateway.activity()
         unknown_drain = review.gateway.drain(_drain(review=0), reopen_after=60)
+        unknown_update = review.gateway.drain(_UPDATE, reopen_after=60)
 
     assert submitting.outside_operations.submitting == 1
     assert submitting.idle_seconds == 0
@@ -938,6 +1002,9 @@ def test_submitting_and_unknown_outside_operations_keep_the_gateway_busy(
     assert unknown.outside_operations.unknown == 1
     assert unknown.idle_seconds == 0
     assert unknown_drain.reasons == ("outside-operation",)
+    # A stop would end a submission in progress; an unknown outcome stays in the journal.
+    assert submitting_update.reasons == ("outside-operation",)
+    assert unknown_update.status == "drained"
 
 
 def test_the_report_holds_no_session_or_project_content(tmp_path: Path) -> None:

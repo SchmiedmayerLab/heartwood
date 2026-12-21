@@ -1,0 +1,1 @@
+(function(){(()=>{let e=window.matchMedia(`(prefers-color-scheme: dark)`),t=e=>{let t=e?`dark`:`light`;document.documentElement.dataset.theme=t,document.documentElement.style.colorScheme=t};t(e.matches);let n=e=>t(e.matches);return e.addEventListener(`change`,n),()=>e.removeEventListener(`change`,n)})()})();

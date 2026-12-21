@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -30,6 +31,8 @@ from heartwood_platform.common.signing import Credentials, presign
 DRS_ID = re.compile(r"^([a-z0-9][a-z0-9-]{0,62})\.([A-Za-z0-9][A-Za-z0-9_.-]{0,127})$")
 RESULTS_PREFIX = "results"
 DATASETS_PREFIX = "datasets"
+# A check that meets a transport error or a server error is sent once more after this pause.
+_RETRY_SECONDS = 0.5
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -68,6 +71,7 @@ class StoreObjects:
         buckets: dict[str, ProjectBucket],
         client: httpx.Client,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         """Sign for ``endpoint`` with each project's account; ``client`` checks inputs exist."""
         # A presigned URL is a credential for its object, so it never travels in plain HTTP.
@@ -78,6 +82,7 @@ class StoreObjects:
         self._buckets = buckets
         self._client = client
         self._clock = clock
+        self._sleep = sleep
 
     def _url(self, method: str, project: str, key: str, expires: int) -> str:
         bucket = self._buckets[project]
@@ -91,6 +96,22 @@ class StoreObjects:
             now=self._clock(),
         )
 
+    def _head(self, url: str) -> httpx.Response:
+        """Send a HEAD request, once more after a transport error or a server error.
+
+        A submission checks its inputs under the project's lock, which one input then
+        holds for up to two HEAD requests with the store client's timeout and the pause.
+        """
+        try:
+            response = self._client.head(url)
+        except httpx.TransportError:
+            pass
+        else:
+            if not response.is_server_error:
+                return response
+        self._sleep(_RETRY_SECONDS)
+        return self._client.head(url)
+
     def input_url(self, project: str, object_id: str, expires: int) -> str:
         """Return a URL that reads one existing object of the project."""
         match = DRS_ID.fullmatch(object_id)
@@ -99,7 +120,7 @@ class StoreObjects:
             raise ObjectNotFoundError
         key = f"{DATASETS_PREFIX}/{match.group(1)}/{match.group(2)}"
         # The check uses its own short-lived URL, so the task's URL is never sent here.
-        response = self._client.head(self._url("HEAD", project, key, 60))
+        response = self._head(self._url("HEAD", project, key, 60))
         if response.status_code == httpx.codes.FORBIDDEN:
             _LOGGER.warning("the store refused the job account of %s", project)
         if response.status_code in {httpx.codes.NOT_FOUND, httpx.codes.FORBIDDEN}:

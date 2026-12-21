@@ -32,6 +32,8 @@ from kube import Cluster
 
 SESSION_LABEL = "heartwood.platform/session"
 DOMAIN = "sessions.heartwood.test"
+# The control service's refusal of a confirmation whose review no longer holds.
+STALE_REVIEW = "the proposal is missing or stale; review the operation again"
 
 
 def poll[T](describe: str, check: Callable[[], T | None], timeout: float = 240) -> T:
@@ -266,10 +268,21 @@ class Server:
             self.browser.cluster, self.browser.pod, self.browser.username, kind, self.project
         )
 
+    def launch(self) -> tuple[int, Any]:
+        """Send a launch, reviewed once more when its review went stale.
+
+        A launch's review names the gateway pod, so a pod that appeared or disappeared
+        between the review and the confirmation makes the review stale.
+        """
+        status, answer = self.operation("session.launch")
+        if (status, answer) == (409, {"error": STALE_REVIEW}):
+            status, answer = self.operation("session.launch")
+        return status, answer
+
     def start(self) -> None:
         """Launch the gateway, wait until it serves, and sign in."""
         started = time.monotonic()
-        status, answer = self.operation("session.launch")
+        status, answer = self.launch()
         assert status == 200, answer
         self.session = answer["session"]
         self.origin = answer["origin"]
@@ -396,7 +409,7 @@ class Server:
         assert status == 201, status
         self.conversation = created["session_id"]
 
-    def command(self, kind: str, payload: dict[str, Any]) -> None:
+    def command(self, kind: str, payload: dict[str, Any], max_time: int = 600) -> None:
         body = {
             "schema_version": "heartwood.session-command.v1",
             "command_id": f"{self.conversation}-{kind}-{uuid4().hex}",
@@ -406,7 +419,7 @@ class Server:
             "payload": payload,
         }
         # A command can start the session's worker before it answers.
-        status, _ = self.api("POST", f"/sessions/{self.conversation}/commands", body, max_time=600)
+        status, _ = self.api("POST", f"/sessions/{self.conversation}/commands", body, max_time)
         assert status == 200, status
 
     def snapshot(self) -> tuple[list[dict[str, Any]], dict[str, Any]]:

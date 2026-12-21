@@ -8,12 +8,13 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import re
 import subprocess
 import sys
 import tempfile
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -21,20 +22,20 @@ import pytest
 from test_chart import _TEMPLATE
 from test_gke_deployment import (
     _CLUSTER,
+    _HOLD,
     _LOCATION,
     _PROJECT,
     FakeCloud,
     Prompt,
     _fail,
     _helm_steps,
-    _load,
     _ok,
     gke_deployment,
     gke_project,
 )
 
-platform_backup = sys.modules["platform_backup"]
-gke_backup = sys.modules.get("gke_backup") or _load("gke_backup")
+gke_backup = importlib.import_module("gke_backup")
+platform_backup = importlib.import_module("platform_backup")
 SetupError = gke_project.SetupError
 
 _API = "https://gkebackup.googleapis.com/v1/"
@@ -48,6 +49,24 @@ _CHART = "heartwood-platform-0.7.0"
 _ISSUER = "https://keycloak.heartwood-platform.svc.cluster.local:8443/realms/heartwood"
 _POSTGRESQL = "registry.example.test/postgres@sha256:" + "1" * 64
 _PLATFORM, _SESSIONS = "heartwood-platform", "heartwood-sessions"
+_SERVICES_IMAGE = "registry.example.test/services@sha256:" + "0" * 64
+# The outputs of a state that holds only the backup plan: those that follow from the
+# cluster and its network have no value.
+_PLAN_ONLY_OUTPUTS = {
+    **dict.fromkeys(
+        [
+            "cluster_name",
+            "cluster_location",
+            "workload_pool",
+            "system_node_pool",
+            "gpu_node_pool",
+            "pod_address_range",
+            "gateway_address",
+        ]
+    ),
+    "pod_pids_limit": 4096,
+    "dns01_service_account": "",
+}
 _CLAIMS = {
     (_PLATFORM, "data-heartwood-control-0"),
     (_PLATFORM, "data-postgresql-0"),
@@ -277,13 +296,23 @@ class BackupCloud(FakeCloud):
         self.claims: dict[tuple[str, str], str] = {}
         # Whether the claims belong to namespaces that are being deleted.
         self.terminating = False
+        # The names of the claims that are being deleted on their own.
+        self.deleting: set[str] = set()
         self.secrets: dict[str, dict[str, Any]] = {}
         self.realm: dict[str, Any] | None = None
         self.workloads: dict[tuple[str, str], dict[str, Any]] = {
             (kind, name): {"replicas": 1, "annotations": {}}
             for kind, name in platform_backup.WRITERS
         }
-        self.gateways = 2
+        self.gateway_pods = 2
+        # The journals on the volume of each gateway claim that has any, by the phase of
+        # their last worker attempt; the volume of any other claim holds revoked workers.
+        self.journals: dict[str, dict[str, dict[str, Any]]] = {}
+        # The claim that each check pod mounts, by the pod's name.
+        self.journal_checks: dict[str, str] = {}
+        self.checked: list[str] = []
+        self.restore_record: dict[str, Any] | None = None
+        self.session_namespaces: list[str] = []
         self.interrupt_uninstall = False
         self.rendered = (
             "kind: Secret\nmetadata:\n  annotations:\n"
@@ -306,6 +335,9 @@ class BackupCloud(FakeCloud):
     def _backup_requested(self) -> bool:
         return self.planned.get("backup_enabled") == "true"
 
+    def _importing(self) -> bool:
+        return bool(self.planned.get("kept_backup_plan"))
+
     def _tofu(self, arguments: list[str]) -> Any:  # noqa: ANN401
         command = arguments[1]
         if command == "state" and arguments[2] == "list":
@@ -317,17 +349,21 @@ class BackupCloud(FakeCloud):
             assert arguments[-1] == gke_deployment.PLAN_RESOURCE
             self.plan_in_state = False
             return _ok()
-        if command == "import":
-            assert arguments[-2:] == [gke_deployment.PLAN_RESOURCE, _PLAN]
-            assert self._requested(arguments)["backup_enabled"] == "true"
-            assert _PLAN in self.api.plans
-            self.plan_in_state = True
-            return _ok()
+        if command == "output" and self.plan_in_state and not self.applied:
+            outputs = {name: {"value": value} for name, value in _PLAN_ONLY_OUTPUTS.items()}
+            return _ok(json.dumps(outputs))
         if command == "plan":
             result = super()._tofu(arguments)
+            if kept := self.planned.get("kept_backup_plan"):
+                assert kept == _PLAN
+                assert self._backup_requested()
+                assert _PLAN in self.api.plans
+                assert not self.plan_in_state
             changed = self._backup_requested() != self.plan_in_state
             return gke_project.Result(2 if changed else result.returncode, "", "")
         if command == "apply" and self._backup_requested():
+            if not self.plan_in_state and _PLAN in self.api.plans and not self._importing():
+                return _fail("Error: backup plan already exists")
             plan = self.api.plans.get(_PLAN) or self.api.add_plan(
                 lastSuccessfulBackupTime=None, protectedNamespaceCount=0
             )
@@ -345,6 +381,10 @@ class BackupCloud(FakeCloud):
         actions = ["no-op"]
         if self._backup_requested() != self.plan_in_state:
             actions = ["create"] if self._backup_requested() else ["delete"]
+        change: dict[str, Any] = {"actions": actions}
+        if self._importing():
+            # The import also adds the label that the provider sets on what it manages.
+            change = {"actions": ["update"], "importing": {"id": _PLAN}}
         if self._backup_requested() or self.plan_in_state:
             resource = {"type": "google_gke_backup_backup_plan", "values": {"name": _CLUSTER}}
             if self._backup_requested():
@@ -353,7 +393,7 @@ class BackupCloud(FakeCloud):
                 {
                     "address": gke_deployment.PLAN_RESOURCE,
                     "type": "google_gke_backup_backup_plan",
-                    "change": {"actions": actions},
+                    "change": change,
                 }
             )
         return plan
@@ -393,7 +433,7 @@ class BackupCloud(FakeCloud):
                         "name": name,
                         **(
                             {"deletionTimestamp": "2026-12-17T12:00:00Z"}
-                            if self.terminating
+                            if self.terminating or name in self.deleting
                             else {}
                         ),
                     },
@@ -414,7 +454,10 @@ class BackupCloud(FakeCloud):
             workload = self.workloads[(words[1], words[2])]
             found = {
                 "metadata": {"annotations": workload["annotations"]},
-                "spec": {"replicas": workload["replicas"]},
+                "spec": {
+                    "replicas": workload["replicas"],
+                    "template": {"spec": {"containers": [{"image": _SERVICES_IMAGE}]}},
+                },
             }
             return _ok(json.dumps(found))
         if words[0] == "annotate":
@@ -430,6 +473,28 @@ class BackupCloud(FakeCloud):
                 words[3].removeprefix("--replicas=")
             )
             return _ok()
+        if words[:2] == ["wait", "--for=condition=Ready"]:
+            assert namespace == _SESSIONS
+            return _ok()
+        if words[0] == "exec":
+            assert namespace == _SESSIONS
+            assert words[2:5] == ["--", platform_backup.PYTHON, "-I"]
+            claim = self.journal_checks[words[1]]
+            self.checked.append(claim)
+            default = {"demo/main": {"phase": "revoked", "pending": False}}
+            return _ok(json.dumps(self.journals.get(claim, default)))
+        if (
+            words[:2] == ["delete", "pods"]
+            and "--selector=heartwood.platform/role=journal-check" in words
+        ):
+            assert any(item.startswith("--timeout=") for item in words)
+            self.journal_checks = {}
+            return _ok()
+        if words[:3] == ["get", "configmap", platform_backup.RESTORE_RECORD]:
+            return _ok(json.dumps(self.restore_record) if self.restore_record else "")
+        if words[:2] == ["get", "namespaces"]:
+            names = [*sorted(self.namespaces), *self.session_namespaces]
+            return _ok(json.dumps({"items": [{"metadata": {"name": name}} for name in names]}))
         if words[:2] == ["get", "pods"]:
             pods = [
                 {
@@ -448,7 +513,7 @@ class BackupCloud(FakeCloud):
         if words[:2] == ["delete", "pods"]:
             assert namespace == _SESSIONS
             assert "--selector=heartwood.platform/role=hosted-gateway" in words
-            self.gateways = 0
+            self.gateway_pods = 0
             return _ok()
         if words[:2] == ["delete", "secrets"]:
             assert "--selector=owner=helm,name=heartwood-platform" in words
@@ -457,6 +522,18 @@ class BackupCloud(FakeCloud):
         if words[0] == "apply":
             path = next(item for item in words if item.startswith("--filename="))
             manifest = json.loads(Path(path.removeprefix("--filename=")).read_text())
+            if manifest["kind"] == "ConfigMap":
+                assert manifest["metadata"]["name"] == platform_backup.RESTORE_RECORD
+                self.restore_record = manifest
+                return _ok()
+            if {item["kind"] for item in manifest["items"]} == {"Pod"}:
+                assert self.gateway_pods == 0
+                for pod in manifest["items"]:
+                    volume = pod["spec"]["volumes"][0]["persistentVolumeClaim"]
+                    assert volume["readOnly"]
+                    assert pod["spec"]["activeDeadlineSeconds"] > 0
+                    self.journal_checks[pod["metadata"]["name"]] = volume["claimName"]
+                return _ok()
             if {item["kind"] for item in manifest["items"]} == {"Namespace"}:
                 self.applied_namespaces = manifest["items"]
                 self.namespaces |= {item["metadata"]["name"] for item in manifest["items"]}
@@ -617,7 +694,7 @@ def test_the_writers_stop_in_order_and_start_again_after_an_interruption() -> No
     del cloud.workloads[("statefulset", "heartwood-jobs")]
     platform_backup.stop_writers(kubectl, lambda _: None)
     assert cloud.running_writers() == []
-    assert cloud.gateways == 0
+    assert cloud.gateway_pods == 0
     scaled = [call[6] for call in cloud.calls if "scale" in call]
     assert scaled[:2] == ["heartwood-console", "heartwood-control"]
     assert scaled[-1] == "postgresql"
@@ -814,6 +891,7 @@ def test_a_deployment_with_backups_creates_the_plan_and_shows_its_cost(tmp_path:
         "project_id": _PROJECT,
         "dns_zone": "",
         "dns_name": "",
+        "control_plane_allowlist": "[]",
         "backup_enabled": "true",
         "backup_cron_schedule": "7 3 * * *",
         "backup_retain_days": "14",
@@ -846,14 +924,40 @@ def test_a_kept_plan_is_taken_into_the_state_and_its_schedule_continues(tmp_path
     cloud.api.add_plan(backupSchedule={"cronSchedule": "17 9 * * *", "paused": True})
     status, lines, _ = _run(cloud, tmp_path, "deploy", "--backup")
     assert status == 0
-    assert cloud.index("import") < cloud.index("plan -input")
-    assert f"The backup plan {_PLAN} exists and is taken into the OpenTofu state." in lines
+    imported = f"The backup plan {_PLAN} exists, and the OpenTofu plan imports it into the state."
+    assert imported in lines
+    assert f"  import/update {gke_deployment.PLAN_RESOURCE}" in lines
+    assert cloud.variables["kept_backup_plan"] == _PLAN
+    assert cloud.plan_in_state
     assert cloud.api.plans[_PLAN]["backupSchedule"]["paused"] is False
     # The plan is in the state now, so the next run imports nothing.
     del cloud.failures["state list"]
-    cloud.calls.clear()
     assert _run(cloud, tmp_path, "deploy", "--backup")[0] == 0
-    assert not any(call.split()[1] == "import" for call in cloud.commands("tofu"))
+    assert "kept_backup_plan" not in cloud.planned
+
+
+def test_a_declined_restore_leaves_the_opentofu_state_as_it_was(tmp_path: Path) -> None:
+    cloud = BackupCloud()
+    cloud.api.add_plan(backupSchedule={"cronSchedule": "17 9 * * *", "paused": True})
+    cloud.api.add_backup("final-1")
+    status, lines, _ = _run(
+        cloud, tmp_path, "deploy", "--backup", "--restore", "final-1", answer="n"
+    )
+    assert status == 0
+    assert "Stopped; nothing changed." in lines
+    assert not cloud.plan_in_state
+    # The plan before the question shows the import, which only the apply performs.
+    assert f"  import/update {gke_deployment.PLAN_RESOURCE}" in lines
+    assert cloud.planned["kept_backup_plan"] == _PLAN
+    assert [call.split()[1] for call in cloud.commands("tofu")] == [
+        "init",
+        "output",
+        "state",
+        "plan",
+        "show",
+        "output",
+    ]
+    assert not cloud.applied
 
 
 def test_the_cost_before_a_deployment_warns_about_a_stale_backup(
@@ -903,9 +1007,287 @@ def test_a_backup_stops_the_writers_checks_the_backup_and_starts_them_again(
     assert set(deployed.api.contents[name]["secrets"]) >= set(platform_backup.REQUIRED_SECRETS)
     # Everything runs again, and the health check follows the start.
     assert len(deployed.running_writers()) == len(platform_backup.WRITERS)
-    assert deployed.gateways == 0
+    assert deployed.gateway_pods == 0
     started = max(i for i, call in enumerate(deployed.calls) if "--replicas=1" in call)
     assert started < deployed.index("--for=condition=Available")
+
+
+def test_a_backup_reads_the_journals_of_every_gateway_volume_before_it_is_taken(
+    deployed: BackupCloud, tmp_path: Path
+) -> None:
+    # A claim that no pod bound holds no journal and gets no check pod.
+    deployed.claims[(_SESSIONS, "hw-home-unbound")] = "Pending"
+    deployed.claims[(_SESSIONS, "hw-home-stopped")] = "Bound"
+    assert _run(deployed, tmp_path, "backup")[0] == 0
+    assert deployed.checked == ["hw-home-0a1b2c", "hw-home-stopped"]
+    # The journals are read once the gateways are gone and before the stores stop.
+    applied = deployed.index("exec hw-journal-check-0")
+    assert deployed.index("delete pods --selector=heartwood.platform/role=hosted-gateway") < applied
+    assert applied < deployed.index("scale statefulset heartwood-jobs")
+    cleanups = [
+        index
+        for index, call in enumerate(deployed.calls)
+        if "delete pods --selector=heartwood.platform/role=journal-check" in " ".join(call)
+    ]
+    # Pods an interrupted check left behind are deleted first, and the check's own after it.
+    assert (
+        deployed.index("delete pods --selector=heartwood.platform/role=hosted-gateway")
+        < cleanups[0]
+    )
+    assert cleanups[0] < deployed.index("exec hw-journal-check-0")
+    assert deployed.index("exec hw-journal-check-1") < cleanups[1]
+    assert deployed.journal_checks == {}
+
+
+def test_the_journals_are_read_a_batch_of_volumes_at_a_time(
+    deployed: BackupCloud, tmp_path: Path
+) -> None:
+    for index in range(platform_backup.JOURNAL_CHECK_BATCH + 1):
+        deployed.claims[(_SESSIONS, f"hw-home-s{index:02d}")] = "Bound"
+    assert _run(deployed, tmp_path, "backup")[0] == 0
+    assert len(deployed.checked) == platform_backup.JOURNAL_CHECK_BATCH + 2
+    cleanups = [
+        call
+        for call in deployed.calls
+        if "delete pods --selector=heartwood.platform/role=journal-check" in " ".join(call)
+    ]
+    # One cleanup before the check and one after each batch.
+    assert len(cleanups) == 3
+
+
+@pytest.mark.parametrize(
+    ("journal", "reason"),
+    [
+        ({"phase": "fenced", "pending": False}, "conversation demo/main: its worker is fenced"),
+        ({"phase": "active", "pending": False}, "conversation demo/main: its worker is active"),
+        ({"phase": "revoked", "pending": True}, "conversation demo/main: an append is unfinished"),
+    ],
+)
+def test_a_journal_without_the_revocation_of_its_worker_fails_the_backup(
+    deployed: BackupCloud, tmp_path: Path, journal: dict[str, Any], reason: str
+) -> None:
+    # The session was stopped before, so no gateway of it runs at the backup.
+    deployed.claims[(_SESSIONS, "hw-home-stopped")] = "Bound"
+    deployed.journals["hw-home-stopped"] = {
+        "demo/main": journal,
+        "demo/other": {"phase": None, "pending": False},
+    }
+    lines: list[str] = []
+    with pytest.raises(RuntimeError, match=f"session stopped, {reason}") as raised:
+        _run(deployed, tmp_path, "backup", lines=lines)
+    assert "0a1b2c" not in str(raised.value)
+    assert "conversation demo/other" not in str(raised.value)
+    assert "HW-WORKER-002" in str(raised.value)
+    # No backup is requested, the check's pods are gone and the platform runs again.
+    assert deployed.api.paths("POST") == []
+    assert deployed.journal_checks == {}
+    assert len(deployed.running_writers()) == len(platform_backup.WRITERS)
+    assert lines[-1] == "Released the update hold heartwood-update-hold."
+
+
+def test_a_gateway_volume_that_cannot_be_read_fails_the_backup(
+    deployed: BackupCloud, tmp_path: Path
+) -> None:
+    deployed.claims[(_SESSIONS, "hw-home-lost")] = "Lost"
+    with pytest.raises(
+        RuntimeError, match=r"cannot be read for their journals: hw-home-lost \(Lost\)"
+    ):
+        _run(deployed, tmp_path, "backup")
+    assert deployed.api.paths("POST") == []
+    # Pods that an earlier check left behind are deleted before the volumes are read.
+    listings = [
+        index
+        for index, call in enumerate(deployed.calls)
+        if f"--namespace={_SESSIONS} get persistentvolumeclaims" in " ".join(call)
+    ]
+    assert (
+        deployed.index("delete pods --selector=heartwood.platform/role=journal-check")
+        < (listings[-1])
+    )
+    assert len(deployed.running_writers()) == len(platform_backup.WRITERS)
+
+
+def test_a_gateway_volume_that_is_being_deleted_fails_the_backup(
+    deployed: BackupCloud, tmp_path: Path
+) -> None:
+    # The backup may still hold the volume of a claim that is being deleted.
+    deployed.claims[(_SESSIONS, "hw-home-removed")] = "Bound"
+    deployed.deleting.add("hw-home-removed")
+    with pytest.raises(
+        RuntimeError, match=r"cannot be read for their journals: hw-home-removed \(being deleted\)"
+    ):
+        _run(deployed, tmp_path, "backup")
+    assert deployed.api.paths("POST") == []
+    assert deployed.checked == []
+    assert len(deployed.running_writers()) == len(platform_backup.WRITERS)
+
+
+@pytest.mark.parametrize(
+    ("failure", "result"),
+    [
+        # A check pod never becomes ready.
+        ("wait --for=condition=Ready", _fail("timed out waiting for the condition")),
+        # The interpreter in a check pod fails, as on a journal it cannot read.
+        ("exec hw-journal-check-0", _fail("json.decoder.JSONDecodeError: Unterminated string")),
+        # The output of a check pod ends early.
+        ("exec hw-journal-check-0", _ok('{"demo/main": {"phase": "rev')),
+    ],
+)
+def test_a_journal_check_that_fails_takes_no_backup_and_deletes_its_pods(
+    deployed: BackupCloud,
+    tmp_path: Path,
+    failure: str,
+    result: Any,  # noqa: ANN401
+) -> None:
+    deployed.claims[(_SESSIONS, "hw-home-stopped")] = "Bound"
+    deployed.failures[failure] = result
+    lines: list[str] = []
+    with pytest.raises((SetupError, ValueError)):
+        _run(deployed, tmp_path, "backup", lines=lines)
+    assert deployed.api.paths("POST") == []
+    # The check's pods are deleted after the failure, and the platform runs again.
+    failed = deployed.index(failure)
+    assert any(
+        index > failed
+        and "delete pods --selector=heartwood.platform/role=journal-check" in " ".join(call)
+        for index, call in enumerate(deployed.calls)
+    )
+    assert deployed.journal_checks == {}
+    assert len(deployed.running_writers()) == len(platform_backup.WRITERS)
+    assert lines[-1] == "Released the update hold heartwood-update-hold."
+
+
+@pytest.mark.parametrize(
+    "last",
+    [
+        # An append that ended early.
+        '{"kind": "worker_attempt.recorded", "payload": {"phase": "rev',
+        # A worker attempt without its phase.
+        '{"kind": "worker_attempt.recorded", "payload": {}}',
+        # A worker attempt whose phase is not named.
+        '{"kind": "worker_attempt.recorded", "payload": {"phase": null}}',
+    ],
+)
+def test_a_journal_whose_last_line_cannot_be_read_fails_its_check(
+    tmp_path: Path, last: str
+) -> None:
+    directory = tmp_path / "state" / "project" / "sessions" / "main"
+    directory.mkdir(parents=True)
+    revoked = {"kind": "worker_attempt.recorded", "payload": {"phase": "revoked"}}
+    journal = directory / "events.jsonl"
+    journal.write_text(json.dumps(revoked) + "\n")
+
+    def check() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-I", "-c", platform_backup.JOURNAL_PHASES, str(tmp_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    read = check()
+    assert read.returncode == 0
+    assert json.loads(read.stdout) == {"project/main": {"phase": "revoked", "pending": False}}
+    journal.write_text(journal.read_text() + last)
+    failed = check()
+    # The pod's command fails, so the check names no phase and takes no backup.
+    assert failed.returncode != 0
+    assert failed.stdout == ""
+
+
+def _journal_phases(volume: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-I", "-c", platform_backup.JOURNAL_PHASES, str(volume)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_the_journals_of_two_projects_are_named_by_project(tmp_path: Path) -> None:
+    for project, phase in (("alpha", "revoked"), ("beta", "active")):
+        directory = tmp_path / "state" / project / "sessions" / "main"
+        directory.mkdir(parents=True)
+        event = {"kind": "worker_attempt.recorded", "payload": {"phase": phase}}
+        (directory / "events.jsonl").write_text(json.dumps(event) + "\n")
+
+    read = _journal_phases(tmp_path)
+
+    assert read.returncode == 0
+    assert json.loads(read.stdout) == {
+        "alpha/main": {"phase": "revoked", "pending": False},
+        "beta/main": {"phase": "active", "pending": False},
+    }
+
+
+@pytest.mark.parametrize("kind", ["directory", "link"])
+def test_a_journal_that_is_not_a_regular_file_fails_its_check(tmp_path: Path, kind: str) -> None:
+    directory = tmp_path / "state" / "project" / "sessions" / "main"
+    directory.mkdir(parents=True)
+    journal = directory / "events.jsonl"
+    if kind == "directory":
+        journal.mkdir()
+    else:
+        # A link whose target does not exist on the volume.
+        journal.symlink_to(tmp_path / "elsewhere.jsonl")
+
+    failed = _journal_phases(tmp_path)
+
+    assert failed.returncode != 0
+    assert "is not a regular file" in failed.stderr
+    assert failed.stdout == ""
+
+
+def test_a_stop_without_gateway_volumes_reads_no_journal() -> None:
+    calls: list[tuple[str, ...]] = []
+
+    def kubectl(*arguments: str) -> str:
+        calls.append(arguments)
+        if "get" in arguments and ("pods" in arguments or "persistentvolumeclaims" in arguments):
+            return json.dumps({"items": []})
+        if "statefulset" in arguments and "heartwood-control" in arguments:
+            return json.dumps({"spec": {"template": {"spec": {"containers": [{"image": "i"}]}}}})
+        return "" if "get" in arguments else "done"
+
+    platform_backup.stop_writers(kubectl, lambda _: None)
+    assert not any("exec" in call or "apply" in call for call in calls)
+
+
+def test_a_backup_holds_the_platform_while_the_writers_are_stopped(
+    deployed: BackupCloud, tmp_path: Path
+) -> None:
+    held: list[bool] = []
+    scale = deployed._kubectl
+
+    def record(arguments: list[str]) -> Any:  # noqa: ANN401
+        if "scale" in arguments:
+            held.append(_HOLD in deployed.config_maps)
+        return scale(arguments)
+
+    deployed._kubectl = record  # type: ignore[method-assign]
+    status, lines, _ = _run(deployed, tmp_path, "backup")
+    assert status == 0
+    # Every stop and start of a writer happened under the hold, which is released.
+    assert held
+    assert all(held)
+    assert _HOLD not in deployed.config_maps
+    assert "Released the update hold heartwood-update-hold." in lines
+
+
+def test_a_hold_of_a_deployment_stops_a_backup_before_the_question(
+    deployed: BackupCloud, tmp_path: Path
+) -> None:
+    deployed.config_maps[_HOLD] = {
+        "metadata": {"namespace": _HOLD[0], "name": _HOLD[1], "resourceVersion": "7"},
+        "data": {
+            "holder": "rollout of 0123",
+            "expires_at": (_NOW + timedelta(minutes=5)).isoformat(),
+        },
+    }
+    with pytest.raises(SetupError, match=r"rollout of 0123.*holds the platform"):
+        _run(deployed, tmp_path, "backup")
+    assert not any("scale" in call for call in deployed.calls)
+    assert deployed.api.paths("POST") == []
 
 
 def test_a_declined_backup_stops_nothing(deployed: BackupCloud, tmp_path: Path) -> None:
@@ -940,9 +1322,11 @@ def test_a_backup_that_failed_or_lacks_a_volume_starts_the_platform_again(
     # The platform writes again, so the backup is not exact and is deleted.
     assert set(deployed.api.backups) == {f"{_PLAN}/backups/scheduled-1"}
     assert (
-        lines[-1]
+        lines[-2]
         == f"Deleted the backup {_PLAN}/backups/manual-20261217-120005, which is not exact."
     )
+    # The hold ends with the failed backup.
+    assert lines[-1] == "Released the update hold heartwood-update-hold."
 
 
 def test_writers_that_do_not_stop_are_started_again(deployed: BackupCloud, tmp_path: Path) -> None:
@@ -963,23 +1347,6 @@ def test_an_interrupted_backup_starts_the_platform_and_deletes_the_backup(
         _run(deployed, tmp_path, "backup")
     assert len(deployed.running_writers()) == len(platform_backup.WRITERS)
     assert set(deployed.api.backups) == {f"{_PLAN}/backups/scheduled-1"}
-
-
-def test_a_health_check_starts_writers_that_a_backup_left_stopped(
-    deployed: BackupCloud, tmp_path: Path
-) -> None:
-    context = f"gke_{_PROJECT}_{_LOCATION}_{_CLUSTER}"
-
-    def kubectl(*arguments: str) -> str:
-        return str(deployed(["kubectl", "--context", context, *arguments]).stdout)
-
-    # The machine of an earlier backup stopped before it could start the writers.
-    platform_backup.stop_writers(kubectl, lambda _: None)
-    assert deployed.running_writers() == []
-    status, lines, _ = _run(deployed, tmp_path, "deploy", "--backup")
-    assert status == 0
-    assert len(deployed.running_writers()) == len(platform_backup.WRITERS)
-    assert any(line.startswith("The platform is healthy.") for line in lines)
 
 
 def test_a_cluster_without_the_platforms_claims_takes_no_backup(
@@ -1037,7 +1404,6 @@ def test_a_restore_brings_the_state_back_before_the_chart_is_installed(
     # The cluster is created at the minor version of the backup's cluster.
     assert lost.variables["kubernetes_version"] == "1.37"
     order = [
-        "import",
         "plan -input",
         "apply -input",
         "install-prerequisites.sh",
@@ -1112,6 +1478,55 @@ def _mounted_rendering(mounted: bool = True) -> str:
         return subprocess.run(
             [*_TEMPLATE, "--values", file.name], check=True, capture_output=True, text=True
         ).stdout
+
+
+def test_a_restore_records_that_the_backups_cluster_is_gone_before_the_chart(
+    lost: BackupCloud, tmp_path: Path
+) -> None:
+    assert _restore(lost, tmp_path)[0] == 0
+    assert lost.restore_record == {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": platform_backup.RESTORE_RECORD, "namespace": _PLATFORM},
+        "data": {
+            "backup": f"{_PLAN}/backups/final-1",
+            "backup_completed_at": "2026-12-17T09:21:40Z",
+        },
+    }
+    assert lost.index("get namespaces") < lost.index("upgrade --install heartwood-platform")
+
+
+def test_a_restore_into_a_cluster_with_session_namespaces_is_refused(
+    lost: BackupCloud, tmp_path: Path
+) -> None:
+    lost.session_namespaces = ["hw-s-0a1b2c"]
+    with pytest.raises(SetupError, match=r"cannot be recorded: .*hw-s-0a1b2c"):
+        _restore(lost, tmp_path)
+    assert lost.restore_record is None
+    assert _helm_steps(lost) == []
+
+
+def test_the_restore_record_names_the_backup_and_its_completion_in_utc() -> None:
+    record = platform_backup.restore_record(
+        "manual-1", datetime(2026, 12, 17, 1, 21, 40, tzinfo=timezone(timedelta(hours=-8)))
+    )
+    assert record["data"] == {"backup": "manual-1", "backup_completed_at": "2026-12-17T09:21:40Z"}
+    with pytest.raises(ValueError, match="time zone"):
+        platform_backup.restore_record("manual-1", datetime(2026, 12, 17, 9, 21, 40))
+    # A repeated run of the same restore finds its record and writes nothing, even after the
+    # control service created a session namespace.
+    calls: list[tuple[str, ...]] = []
+
+    def kubectl(*arguments: str) -> str:
+        calls.append(arguments)
+        if "configmap" in arguments:
+            return json.dumps(record)
+        return json.dumps({"items": [{"metadata": {"name": "hw-s-0a1b2c"}}]})
+
+    platform_backup.record_restore(
+        kubectl, "manual-1", datetime(2026, 12, 17, 9, 21, 40, tzinfo=UTC)
+    )
+    assert len(calls) == 1
 
 
 def test_a_restore_names_the_projects_that_mount_a_dataset_version(
@@ -1202,6 +1617,24 @@ def test_a_repeated_restore_reads_no_offered_versions_once_the_cluster_exists(
     assert _restore(lost, tmp_path)[0] == 0
     assert not any("get-server-config" in call for call in lost.commands("gcloud"))
     assert lost.variables["kubernetes_version"] == "1.36"
+
+
+def test_a_state_that_holds_only_the_backup_plan_is_restored_into_a_new_cluster(
+    lost: BackupCloud, tmp_path: Path
+) -> None:
+    # An apply that stopped after it took the kept plan into the state left no cluster.
+    lost.plan_in_state = True
+    lost.offered = ["1.38.1-gke.1000000", "1.37.5-gke.1200000"]
+    lost.master_version = "1.37.5-gke.1200000"
+    assert _restore(lost, tmp_path)[0] == 0
+    # The outputs without a value name no cluster, so the offered versions are read.
+    assert any("get-server-config" in call for call in lost.commands("gcloud"))
+    assert lost.variables["kubernetes_version"] == "1.37"
+    # The render before the question takes the stand-in pod range.
+    cloud = BackupCloud()
+    cloud.api.add_plan(backupSchedule={"cronSchedule": "17 9 * * *", "paused": True})
+    cloud.plan_in_state = True
+    assert _run(cloud, tmp_path, "deploy", "--backup")[0] == 0
 
 
 def test_the_release_channel_is_the_one_of_the_opentofu_configuration() -> None:
@@ -1555,6 +1988,135 @@ def test_a_removal_keeps_the_backups_after_a_final_backup(
     assert "No backup plan or backup of the deployment is left." in lines
 
 
+def test_a_removal_holds_the_platform_through_its_final_backup_and_the_uninstallation(
+    deployed: BackupCloud, tmp_path: Path
+) -> None:
+    held: list[bool] = []
+    holders: list[str] = []
+    kubectl, helm = deployed._kubectl, deployed._helm
+
+    def record_scale(arguments: list[str]) -> Any:  # noqa: ANN401
+        if "scale" in arguments:
+            held.append(_HOLD in deployed.config_maps)
+            if _HOLD in deployed.config_maps:
+                holders.append(deployed.config_maps[_HOLD]["data"]["holder"])
+        return kubectl(arguments)
+
+    def record_uninstall(arguments: list[str]) -> Any:  # noqa: ANN401
+        if "uninstall" in arguments:
+            held.append(_HOLD in deployed.config_maps)
+        return helm(arguments)
+
+    deployed._kubectl = record_scale  # type: ignore[method-assign]
+    deployed._helm = record_uninstall  # type: ignore[method-assign]
+    status, lines, _ = _run(deployed, tmp_path, "remove", "--keep-backups")
+    assert status == 0
+    # The writers stop for the final backup and the release is uninstalled under the hold.
+    assert held
+    assert all(held)
+    assert {holder.split(",")[0] for holder in holders} == {"remove"}
+    assert any(line.startswith("Took the update hold") for line in lines)
+    assert deployed.index("create --filename") < deployed.index("scale statefulset postgresql")
+
+
+def test_a_deployment_starts_stopped_writers_before_it_releases_the_hold(
+    deployed: BackupCloud, tmp_path: Path
+) -> None:
+    context = f"gke_{_PROJECT}_{_LOCATION}_{_CLUSTER}"
+
+    def kubectl(*arguments: str) -> str:
+        return str(deployed(["kubectl", "--context", context, *arguments]).stdout)
+
+    platform_backup.stop_writers(kubectl, lambda _: None)
+    deployed.calls.clear()
+    status, lines, _ = _run(deployed, tmp_path, "deploy", "--backup")
+    assert status == 0
+    started = min(i for i, call in enumerate(deployed.calls) if "--replicas=1" in call)
+    released = deployed.index("--raw=/api/v1/namespaces/heartwood-platform/configmaps/")
+    assert deployed.index("create --filename") < started < released
+    assert len(deployed.running_writers()) == len(platform_backup.WRITERS)
+    assert any(line.startswith("The platform is healthy.") for line in lines)
+
+
+def _stop_writers(cloud: BackupCloud) -> None:
+    """Stop the writers as a backup whose machine stopped before it started them left them."""
+    context = f"gke_{_PROJECT}_{_LOCATION}_{_CLUSTER}"
+
+    def kubectl(*arguments: str) -> str:
+        return str(cloud(["kubectl", "--context", context, *arguments]).stdout)
+
+    platform_backup.stop_writers(kubectl, lambda _: None)
+    assert cloud.running_writers() == []
+
+
+def test_a_resumption_starts_stopped_writers_under_its_hold(
+    deployed: BackupCloud, tmp_path: Path
+) -> None:
+    _stop_writers(deployed)
+    held: list[bool] = []
+    kubectl = deployed._kubectl
+
+    def record(arguments: list[str]) -> Any:  # noqa: ANN401
+        if "scale" in arguments:
+            held.append(_HOLD in deployed.config_maps)
+        return kubectl(arguments)
+
+    deployed._kubectl = record  # type: ignore[method-assign]
+    status, _, _ = _run(deployed, tmp_path, "resume")
+    assert status == 0
+    assert held
+    assert all(held)
+    assert len(deployed.running_writers()) == len(platform_backup.WRITERS)
+    assert _HOLD not in deployed.config_maps
+
+
+def test_a_resumption_without_an_installed_release_starts_no_writer_without_a_hold(
+    deployed: BackupCloud, tmp_path: Path
+) -> None:
+    _stop_writers(deployed)
+    # A removal stopped the writers for its final backup and was interrupted.
+    deployed.release[-1]["status"] = "uninstalling"
+    _run(deployed, tmp_path, "resume")
+    assert deployed.running_writers() == []
+    assert _HOLD not in deployed.config_maps
+
+
+def test_a_deployment_without_an_installed_release_starts_no_writer_without_a_hold(
+    deployed: BackupCloud, tmp_path: Path
+) -> None:
+    _stop_writers(deployed)
+    deployed.release[-1]["status"] = "uninstalling"
+    deployed.calls.clear()
+    assert _run(deployed, tmp_path, "deploy", "--backup")[0] == 0
+    assert not any("scale" in call for call in deployed.calls)
+    assert not any("create --filename" in " ".join(call) for call in deployed.calls)
+
+
+def test_a_backup_that_holds_the_platform_during_a_resumption_keeps_its_writers_stopped(
+    deployed: BackupCloud, tmp_path: Path
+) -> None:
+    _stop_writers(deployed)
+    kubectl = deployed._kubectl
+
+    def backup_meanwhile(arguments: list[str]) -> Any:  # noqa: ANN401
+        if arguments[2:4] == ["get", "nodes"]:
+            # A backup takes the hold after the resumption checked for one.
+            deployed.config_maps[_HOLD] = {
+                "metadata": {"namespace": _HOLD[0], "name": _HOLD[1], "resourceVersion": "7"},
+                "data": {
+                    "holder": "backup, started 2026-12-17T12:00:00+00:00",
+                    "expires_at": (_NOW + timedelta(minutes=5)).isoformat(),
+                    "drain": "false",
+                },
+            }
+        return kubectl(arguments)
+
+    deployed._kubectl = backup_meanwhile  # type: ignore[method-assign]
+    with pytest.raises(SetupError, match=r"backup, started .* holds the platform"):
+        _run(deployed, tmp_path, "resume")
+    assert deployed.running_writers() == []
+
+
 def test_a_repeated_removal_takes_no_backup_of_a_cluster_without_the_platform(
     deployed: BackupCloud, tmp_path: Path
 ) -> None:
@@ -1734,3 +2296,46 @@ def test_main_reports_a_refused_restore(
     )
     assert status == 1
     assert "is not a backup of the deployment's plan" in capsys.readouterr().err
+
+
+def test_the_journal_check_reads_the_last_worker_attempt_of_each_journal(tmp_path: Path) -> None:
+    sessions = tmp_path / "state" / "4f0c3a5e-0000-4000-8000-000000000001" / "sessions"
+
+    def journal(name: str, phases: list[str], *, pending: bool = False) -> None:
+        directory = sessions / name
+        directory.mkdir(parents=True)
+        events = [{"kind": "user_message.recorded", "payload": {"text": "phase revoked"}}]
+        events += [{"kind": "worker_attempt.recorded", "payload": {"phase": p}} for p in phases]
+        lines = "".join(json.dumps(event) + "\n" for event in events)
+        (directory / "events.jsonl").write_text(lines)
+        if pending:
+            (directory / ".pending-commit.json").write_text("{}")
+
+    journal("revoked", ["prepared", "active", "fenced", "revoked"])
+    journal("fenced", ["prepared", "active", "revoked", "prepared", "active", "fenced"])
+    journal("local", [])
+    journal("pending", ["prepared", "active", "fenced", "revoked"], pending=True)
+    (sessions / "empty").mkdir()
+    output = subprocess.run(
+        [sys.executable, "-I", "-c", platform_backup.JOURNAL_PHASES, str(tmp_path)],
+        capture_output=True,
+        check=True,
+        text=True,
+    ).stdout
+    found = json.loads(output)
+    project = "4f0c3a5e-0000-4000-8000-000000000001"
+    assert found == {
+        f"{project}/revoked": {"phase": "revoked", "pending": False},
+        f"{project}/fenced": {"phase": "fenced", "pending": False},
+        f"{project}/local": {"phase": None, "pending": False},
+        f"{project}/pending": {"phase": "revoked", "pending": True},
+    }
+    assert platform_backup._unrevoked("hw-home-s", found) == [
+        f"session s, conversation {project}/fenced: its worker is fenced",
+        f"session s, conversation {project}/pending: an append is unfinished",
+    ]
+    # A volume without state, as of a gateway that never started, has no journal.
+    empty = tmp_path / "none"
+    empty.mkdir()
+    command = [sys.executable, "-I", "-c", platform_backup.JOURNAL_PHASES, str(empty)]
+    assert json.loads(subprocess.run(command, capture_output=True, check=True).stdout) == {}

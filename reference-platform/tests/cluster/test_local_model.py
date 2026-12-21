@@ -124,7 +124,8 @@ def test_the_runtime_requires_its_key_for_completions_and_lists_models_without_i
         assert _status(port, ca, "GET", "/v1/models") == 200
         assert _status(port, ca, "POST", "/v1/chat/completions") == 401
         assert _status(port, ca, "POST", "/v1/chat/completions", "not-the-key") == 401
-        assert _status(port, ca, "POST", "/v1/chat/completions", key) == 200
+        admitted = _status(port, ca, "POST", "/v1/chat/completions", key)
+        assert admitted == 200
         # Without the web interface, its page is not served.
         assert _status(port, ca, "GET", "/") != 200
 

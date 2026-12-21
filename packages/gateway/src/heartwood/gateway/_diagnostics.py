@@ -288,9 +288,9 @@ _DIAGNOSTICS: dict[str, DiagnosticDefinition] = {
     ),
     "gateway-drained": DiagnosticDefinition(
         "HW-INGRESS-006",
-        "The platform is stopping this idle gateway",
+        "The platform is stopping this gateway",
         "Send the command or start the model transfer again after the session restarts.",
-        "/reference/troubleshooting/#hw-ingress-006-the-platform-is-stopping-this-idle-gateway",
+        "/reference/troubleshooting/#hw-ingress-006-the-platform-is-stopping-this-gateway",
     ),
     "installed-skills": DiagnosticDefinition(
         "HW-SKILL-001",

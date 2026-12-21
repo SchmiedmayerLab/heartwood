@@ -14,6 +14,7 @@ export default [
     ignores: [
       "dist/**/*",
       "dist-console/**/*",
+      "dist-keycloak-theme/**/*",
       "coverage/**/*",
       "playwright-report/**/*",
     ],

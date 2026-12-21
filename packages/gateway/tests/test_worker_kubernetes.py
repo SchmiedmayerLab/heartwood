@@ -171,8 +171,18 @@ def _objects(admission: KubernetesWorkerAdmission) -> Objects:
                         if key != "readOnlyRootFilesystem"
                     },
                     "volumeMounts": [
-                        {"mountPath": "/inputs", "name": "inputs", "readOnly": True},
-                        {"mountPath": "/skills", "name": "skills", "readOnly": True},
+                        {
+                            "mountPath": "/inputs",
+                            "name": "inputs",
+                            "readOnly": True,
+                            "subPath": "inputs",
+                        },
+                        {
+                            "mountPath": "/skills",
+                            "name": "skills",
+                            "readOnly": True,
+                            "subPath": "skills",
+                        },
                         {
                             "mountPath": "/.openshell/runtime",
                             "name": "openshell-runtime",
@@ -1178,7 +1188,12 @@ _UNOBSERVED_MOUNT = "projection mounts were not observed"
         (_volume(1, "persistentVolumeClaim", "claimName"), "project-data", _READ_ONLY_MOUNT),
         (_volume(0), {"name": "inputs", "hostPath": {"path": "/"}}, _READ_ONLY_MOUNT),
         (_volume(0), {"name": "inputs", "emptyDir": {}}, _READ_ONLY_MOUNT),
+        # The mount shows the claim's root, another directory of it, or the directory of
+        # the other projection, instead of the directory staging filled.
+        ((*_AGENT, "volumeMounts", 0, "subPath"), _DELETE, _READ_ONLY_MOUNT),
         ((*_AGENT, "volumeMounts", 0, "subPath"), "selected", _READ_ONLY_MOUNT),
+        ((*_AGENT, "volumeMounts", 0, "subPath"), "inputs/data", _READ_ONLY_MOUNT),
+        ((*_AGENT, "volumeMounts", 1, "subPath"), "inputs", _READ_ONLY_MOUNT),
         ((*_AGENT, "volumeMounts", 0, "subPathExpr"), "$(POD_NAME)", _READ_ONLY_MOUNT),
         ((*_AGENT, "volumeMounts", 1, "mountPropagation"), "Bidirectional", _READ_ONLY_MOUNT),
         ((*_AGENT, "volumeMounts", 5, "mountPath"), "//inputs", _UNOBSERVED_MOUNT),
@@ -1801,6 +1816,7 @@ def _project_data(**changes: object) -> dict[str, object]:
         "project": "demo",
         "content_sha256": _CONTENT,
         "mount_path": "/data",
+        "sub_path": "data",
         **changes,
     }
 
@@ -1825,7 +1841,7 @@ def _with_project_data(admission: KubernetesWorkerAdmission) -> Objects:
         },
     )
     spec["containers"][0]["volumeMounts"].insert(
-        2, {"mountPath": "/data", "name": "project-data", "readOnly": True}
+        2, {"mountPath": "/data", "name": "project-data", "readOnly": True, "subPath": "data"}
     )
     objects["persistentvolumeclaim/hw-project-data-eeeeeeeeeeeeeeee"] = {
         "apiVersion": "v1",
@@ -1866,6 +1882,7 @@ def test_a_declared_project_data_volume_is_admitted_and_recorded(
         "project": "demo",
         "content_sha256": _CONTENT,
         "access_modes": ["ReadWriteOnce"],
+        "sub_paths": ["data"],
     }
 
 
@@ -2005,6 +2022,26 @@ _CLAIM_KEY = "persistentvolumeclaim/hw-project-data-eeeeeeeeeeeeeeee"
             "hw-project-data-other",
             "read-only at its declared path",
         ),
+        # The mount shows the volume's root, another directory of it, or a sub-path that
+        # the container's environment chooses.
+        (
+            "pod/hw--",
+            ("spec", "containers", 0, "volumeMounts", 2, "subPath"),
+            _DELETE,
+            "read-only at its declared path",
+        ),
+        (
+            "pod/hw--",
+            ("spec", "containers", 0, "volumeMounts", 2, "subPath"),
+            "data/synthetic-cohort",
+            "read-only at its declared path",
+        ),
+        (
+            "pod/hw--",
+            ("spec", "containers", 0, "volumeMounts", 2, "subPathExpr"),
+            "$(DATA)",
+            "read-only at its declared path",
+        ),
     ],
 )
 def test_project_data_out_of_its_declaration_is_refused(
@@ -2061,7 +2098,46 @@ def test_the_driver_configuration_attaches_the_project_data_read_only(tmp_path: 
         "name": "project-data",
         "mount_path": "/data",
         "read_only": True,
+        "sub_path": "data",
     }
+    # The projections of the attempt's inputs and Skills show the directory staging filled.
+    assert config["containers"]["agent"]["volume_mounts"][:-1] == [
+        {"name": mount, "mount_path": "/" + mount, "read_only": True, "sub_path": mount}
+        for mount in ("inputs", "skills")
+    ]
+
+
+def test_project_data_without_a_sub_path_is_mounted_and_admitted_at_the_volumes_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from heartwood.gateway.worker_kubernetes import KubernetesWorkerVolumes
+
+    settings = _settings(tmp_path, project_data=_project_data(sub_path=None))
+    config = KubernetesWorkerVolumes(settings, _intent()).driver_config()
+    assert config["containers"]["agent"]["volume_mounts"][-1] == {
+        "name": "project-data",
+        "mount_path": "/data",
+        "read_only": True,
+    }
+    admission = KubernetesWorkerAdmission(settings, _intent())
+    objects = _with_project_data(admission)
+    mount = _workload(objects)["spec"]["containers"][0]["volumeMounts"][2]
+    del mount["subPath"]
+    _serve(admission, monkeypatch, objects)
+    admission.inspect_worker(_SANDBOX_ID)
+    # An undeclared sub-path is refused.
+    mount["subPath"] = "data"
+    _serve(admission, monkeypatch, objects)
+    with pytest.raises(WorkerAttemptError, match="read-only at its declared path"):
+        admission.inspect_worker(_SANDBOX_ID)
+
+
+@pytest.mark.parametrize("sub_path", ["", ".", "..", "data/cohort", "/data", "Data", "-data"])
+def test_the_project_data_sub_path_names_one_directory_of_the_volume(
+    tmp_path: Path, sub_path: str
+) -> None:
+    with pytest.raises(ValueError, match="sub_path"):
+        _settings(tmp_path, project_data=_project_data(sub_path=sub_path))
 
 
 @pytest.mark.parametrize(

@@ -11,8 +11,8 @@ SPDX-License-Identifier: MIT
 # GKE Infrastructure
 
 This OpenTofu configuration defines the Google Kubernetes Engine (GKE) cluster for the reference platform.
-It holds every cloud-specific setting of that deployment.
-`../../tools/gke_deployment.py` deploys, backs up, suspends, resumes and removes the platform on it, each with one command, and restores a backup into a new cluster.
+With the spend limit function in `spend-limit/` and the deployment function in `deployment/`, it holds every cloud-specific setting of that deployment.
+`../../tools/gke_deployment.py` deploys, backs up, suspends, resumes and removes the platform on it, each with one command, restores a backup into a new cluster, and upgrades a release from inside the cluster for [continuous deployment](#continuous-deployment).
 
 ## Deploy
 
@@ -29,27 +29,51 @@ python3 reference-platform/tools/gke_deployment.py deploy --project PROJECT \
 
 `--images` takes the chart values that pin the platform images by digest, as `python3 reference-platform/tools/publish_images.py values RECORD` writes them from the verified record of a published commit.
 `--values` takes the chart values of the deployment, such as projects, researchers, administrators, the model route and, without a DNS zone, the console host and the session domain; it can be given more than once.
+`--control-plane-allowlist CIDR` names an IPv4 address range that may connect to the address of the Kubernetes API, as [Control Plane Access](#control-plane-access) describes; it can be given more than once.
+`--continuous-deployment` installs what [rollouts](#rollout) from the project's deployment function need.
+`--qualification` lets the identity of the [GKE qualification](#gke-qualification-from-github) administer the cluster.
+`--provider-client-secret SECRET` provides the client secret of an [institutional sign-in](../../README.md#institutional-sign-in) from the secret `SECRET` in the project's Secret Manager, as [Identity Provider Client Secret](#identity-provider-client-secret) describes.
 
 The command:
 
 1. initializes OpenTofu with the state bucket `gs://PROJECT-heartwood-state`, from which another machine can continue, and plans this configuration; the state lies at the bucket's root, or under the object prefix given with `--state-prefix`;
-2. renders the chart with all values, with a stand-in pod range before the first apply, and stops when the chart refuses them;
+2. renders the chart with all values, with a stand-in pod range before the first apply, and stops when the chart refuses them; with `--provider-client-secret`, reads the client secret;
 3. shows the project's resources with their estimated cost, the estimated cost per hour of the deployment once the platform runs and of each GPU node, and the planned changes, and asks before it creates or changes any resource; when the plan has no changes, it first fetches the cluster's credentials into the kubeconfig, which selects the cluster's context, to compare the release;
-4. applies the plan and fetches the cluster's credentials into the kubeconfig that `KUBECONFIG` selects;
-5. installs the [cluster prerequisites](../../README.md#cluster-prerequisites) with the data plane Service as a load balancer at the reserved address, and checks the node requirements with `check-node-requirements.sh`;
-6. installs or upgrades the chart release `heartwood-platform` with `values-gke.yaml`, the image values, the deployment's values and the values that follow from the OpenTofu outputs: the chart's Gateway with the GatewayClass `heartwood`, the namespace and pod labels of the Envoy data plane, and the pod address range as the trusted proxy source;
-7. waits until the platform's deployments are available and its stateful sets are rolled out, the certificate is issued when a DNS zone is given, the Gateway is programmed and its load balancer has the reserved address;
-8. completes a TLS handshake with the console host at the reserved address, and prints the addresses.
+4. when the plan changes resources and keeps the cluster that the state names, neither creating nor replacing it, fetches the cluster's credentials into the kubeconfig that `KUBECONFIG` selects and, when the cluster has an installed release, takes the [update hold](#update-hold);
+5. applies the plan and fetches the cluster's credentials;
+6. when the cluster has an installed release, takes the update hold, or renews the hold of step 4 for its whole lifetime;
+7. installs the [cluster prerequisites](../../README.md#cluster-prerequisites) with the data plane Service as a load balancer at the reserved address, checks the node requirements with `check-node-requirements.sh`, given the pod process limit that the `system` node pool configures, writes or checks the Secret with the identity provider's client secret when the values name one, and, under the hold, starts the platform's writers that an interrupted [backup](#backup-on-request) left stopped;
+8. before it upgrades an installed release, waits until the control service stopped every session gateway;
+9. installs or upgrades the chart release `heartwood-platform` with `values-gke.yaml`, the image values, the deployment's values and the values that follow from the OpenTofu outputs: the chart's Gateway with the GatewayClass `heartwood`, the namespace and pod labels of the Envoy data plane, and the pod address range as the trusted proxy source;
+10. with `--continuous-deployment`, installs the namespace `heartwood-deployment` with the rights and admission policies of [rollouts](#rollout) and records the deployed commit; without the option, removes them; with `--qualification`, binds `cluster-admin` to the qualification identity in the ClusterRoleBinding `heartwood-qualification`; without the option, removes that binding;
+11. deletes the hold;
+12. waits until the platform's deployments are available and its stateful sets are rolled out, the certificate is issued when a DNS zone is given, the Gateway is programmed and its load balancer has the reserved address;
+13. completes a TLS handshake with the console host at the reserved address, and prints the addresses.
 
 In the handshake, a certificate from Let's Encrypt must be trusted by the machine that runs the command and name the host; a certificate of the platform CA, of the Let's Encrypt staging environment or from the operator's `control.gateways.gateway.certificateSecret` is not verified, and the output says so.
 
+Before it changes a cluster that it keeps, the command reads the release through the cluster's Kubernetes API and, when one is installed, takes the update hold, so it stops without a change when that API does not answer.
+
 A second run with the same inputs asks nothing and reports no changes: OpenTofu plans no change, and the release's description holds a digest of the chart, the prerequisite scripts with their pinned sources, every values file and the certificate request of its last installation.
 The run still applies the prerequisites again and checks the node requirements and the platform's health.
+Where the node proxy answers NotFound for the kubelet configuration, the node check takes the pod process limit of the `system` node pool. It is the node pool's setting; the kubelet's own value is not read.
 An interrupted run can be started again and continues from the state it finds.
-A release that an interrupted run left pending is rolled back to its last revision first, or uninstalled when its first installation did not finish; a run with `--restore` does neither, as [Restore](#restore) describes.
+A release that an interrupted run left pending is rolled back to its last deployed revision first, or uninstalled when its first installation did not finish; a run with `--restore` does neither, as [Restore](#restore) describes.
 OpenTofu releases its state lock when it is interrupted; a lock that remains after a machine stopped is released with `tofu force-unlock` and the lock ID from the error.
 `--yes` skips the question.
 `remove` takes the same `--state-prefix`, and stops before it asks when the state under that prefix holds no resource while the cluster exists.
+
+### Identity Provider Client Secret
+
+When the chart values set `keycloak.identityProvider.clientSecretName`, Keycloak does not start without that Secret in `heartwood-platform`, so the command needs it before it installs the chart.
+With `--provider-client-secret SECRET`, it reads the latest version of the secret `SECRET` in the project's Secret Manager before it asks, which needs the Secret Manager API in the project and `roles/secretmanager.secretAccessor` on that secret for the account that runs the command, such as `heartwood-operator`; `gke_project.py setup` grants neither.
+Once the cluster and the namespace exist, it creates or replaces the Secret named by `clientSecretName` with that value under the key `client-secret`, without one trailing newline, with a server-side apply.
+The value passes only through the standard output of `gcloud` and the standard input of `kubectl`, and is in no command line, file, log or OpenTofu state.
+A later run with the option writes the value again, also without a question when nothing else changes, which leaves an unchanged Secret as it is and lets a new version take effect in Keycloak within about a minute.
+
+Without the option, the Secret must exist with the key `client-secret`, created as [Provider Registration](../../README.md#provider-registration) describes or by a [restore](#restore).
+Otherwise the command stops before it installs the chart, names the Secret, and keeps the infrastructure, so a run with the option continues.
+The command refuses `--provider-client-secret` when the values name no identity provider.
 
 ### Credentials
 
@@ -60,6 +84,31 @@ With `CLOUDSDK_AUTH_ACCESS_TOKEN` set, `gke-gcloud-auth-plugin` gives `kubectl` 
 An access token expires after one hour, and a deployment can take longer.
 The step that runs when the token expires fails with an authentication error; the command stops and can be run again with a new token.
 OpenTofu can then fail to release its state lock as well; the next run reports the lock, which `tofu force-unlock` with the lock ID releases.
+
+### Control Plane Access
+
+The Kubernetes API has two endpoints.
+Its address accepts connections only from the cluster's nodes and from the ranges of `--control-plane-allowlist`; without the option it accepts no other address, and the address ranges of other Google Cloud customers are never included.
+A later deployment replaces the ranges with the ones it is given.
+The DNS-based endpoint of the cluster accepts a request from any address only with a Google Cloud credential that holds `container.clusters.connect` on the cluster, and Kubernetes then authorizes the request as for the other endpoint.
+The commands fetch the cluster's credentials with `gcloud container clusters get-credentials --dns-endpoint`, so they need no range in the allowlist; `roles/container.admin` of `heartwood-operator` holds the permission.
+A tool that uses the address, such as `kubectl` with credentials fetched without `--dns-endpoint`, needs its address in the allowlist.
+
+### Update Hold
+
+An upgrade restarts the platform's services, which ends agent turns that run through them.
+Before `deploy` changes a cluster with an installed release, with OpenTofu or by installing the prerequisites, it creates the ConfigMap `heartwood-update-hold` in `heartwood-platform`, the [update hold](../../README.md#update-hold) of the control service, with its drain off: the service launches no session, and running gateways stay.
+The command keeps the hold until the release and the record of the deployed commit are in place, also in a run that changes neither, so no rollout changes the cluster meanwhile.
+A hold taken before OpenTofu changed the cluster is renewed afterwards for its whole lifetime; when it is gone or changed by then, the command stops before it installs the prerequisites.
+An apply that takes longer than the hold's two hours leaves the cluster to a rollout that starts after the hold ended.
+Before it upgrades the release, the command switches the hold's drain on, so the service stops each gateway in which no command, agent turn, outside submission or model transfer runs, and the command checks every 10 seconds whether a gateway pod is left in any namespace and upgrades the release once none is.
+A gateway that runs work keeps running, and so does one whose listener does not answer the drain; when one is left after 30 minutes, the command deletes the hold and fails without changing the release, and its output names the gateway pods that were left.
+The control service also stops gateways with open reviews and outside operations of unknown outcome, and the stop ends processes that commands left running in the background of the session's workers, as the [update hold](../../README.md#update-hold) of the control service describes.
+Only the control service stops gateways: when gateways run and it has no ready replica, the command fails at the first check and names the label of the gateway pods, which an operator then deletes, ending the work in them, before deploying again.
+The command deletes the hold when it ends, also after a failure; a hold that it cannot delete, or that a stopped machine left, ends two hours after it was taken or renewed.
+While another command holds the platform, the command stops before OpenTofu changes the cluster or the cluster prerequisites are installed, and names the holder and the time at which the hold ends.
+A first installation takes no hold.
+Researchers launch their sessions again after the update, on the same volumes.
 
 ### Public Host Names
 
@@ -107,6 +156,148 @@ That pod is the task's worker, and the task's executor runs on the worker's node
 Different tasks can run in different zones.
 The worker's Job does not retry, so a worker that a spot preemption stops ends its task instead of starting again in another zone.
 
+## Continuous Deployment
+
+A commit of `main` whose images the Native Qualification workflow published reaches an environment's cluster in three steps, each of which decides one thing:
+
+```mermaid
+flowchart LR
+    Job["GitHub Actions job<br/>in the GitHub environment"] -->|"identity token,<br/>record and attestation"| Function["Deployment function<br/>in the project"]
+    Function -->|"creates through the<br/>DNS-based endpoint"| Rollout["Rollout Job<br/>in the cluster"]
+    Rollout -->|"helm upgrade"| Release["Release<br/>heartwood-platform"]
+```
+
+GitHub decides who and what may deploy, with the protection rules of the environment.
+The [deployment function](#deployment-function) decides whether the commit is deployed: only a published and attested commit that is ahead of the deployed one.
+The [rollout](#rollout) in the cluster upgrades the release.
+The job holds no cloud secret and never connects to the Kubernetes API.
+
+### Deployment Workflow
+
+[`platform-deployment.yml`](../../../.github/workflows/platform-deployment.yml) is a reusable workflow that deploys one commit to one environment.
+Its job runs in the GitHub environment of that name, with the steps of [`platform_deployment.py`](../../tools/platform_deployment.py).
+It downloads the commit's verified record of published images from the Native Qualification run and the record's attestation, and obtains an identity token of the deployment identity for the function through workload identity federation; no key is stored and no credential file is written.
+It sends the request to the function, as a validation in a dry run, and asks the function until the rollout ended; a failed rollout fails the job with its reason.
+It then asks the console for the commit it runs and for whether it presents itself as a development preview, as the environment should, and checks that the console and the sign-in at the identity provider answer.
+One deployment of an environment runs at a time, and a dry run waits apart from the deployments, so it never replaces one that waits.
+
+[`continuous-deployment.yml`](../../../.github/workflows/continuous-deployment.yml) starts it for `dev` after every run of the Native Qualification workflow on `main`, once that run ended.
+It deploys the run's commit when the job that verifies the published images passed, also when a later job of the run failed, and passes a run without verified images over.
+When a newer commit was deployed meanwhile, the function refuses the older one and the run ends without an error.
+A manual run takes a commit of `main`, the Native Qualification run that published and verified its images, and `dry_run`, which is on by default and checks the request without starting a rollout.
+
+The GitHub environment needs these settings, which the workflow does not create:
+
+| Setting | Value |
+|---|---|
+| Deployment branches | For `dev`, the branch `main` only |
+| Variables `WORKLOAD_IDENTITY_PROVIDER`, `DEPLOYMENT_SERVICE_ACCOUNT`, `DEPLOYMENT_FUNCTION_URL` | As `gke_project.py setup --deployment` prints them |
+| Variable `CONSOLE_URL` | The console's address, `https://NAME` of `--dns-name` |
+| Secrets | None |
+
+The deployment of `dev` sets the chart value `deployment.preview` to `true` in a file of `deploy --values`, so the console states that the installation is a development preview; a rollout keeps the value, and the workflow's check fails without it.
+The check needs the [public host names](#public-host-names), because it reaches the console and the identity provider from outside the cluster.
+
+Google Cloud accepts the job's token only under the [provider's condition](#deployments-from-github): from this workflow file, called by `continuous-deployment.yml`, on the environment's ref, in a job that GitHub admitted to the environment.
+
+### Rollout
+
+A rollout upgrades the release from inside the cluster to the images of one published commit.
+It runs as the Job `heartwood-rollout` in the namespace `heartwood-deployment`, from the deployment image `heartwood-deployment` of that commit, which holds the chart, Helm, kubectl and `gke_deployment.py` with the tools it imports.
+The Job's container receives the commit's record of published images in `HEARTWOOD_ROLLOUT_RECORD` and the commit that the deployment function found deployed in `HEARTWOOD_ROLLOUT_OVER`, and runs `gke_deployment.py rollout`, which:
+
+1. refuses a cluster without an installed release and a record of its deployment, because the first installation is the operator's `deploy --continuous-deployment`;
+2. takes the [update hold](#update-hold) with its drain off, under which no other command changes the release, and starts the platform's writers that an interrupted [backup](#backup-on-request) left stopped;
+3. reads the commit that the release runs from the values of the last revision that Helm deployed and refuses a release without one, corrects the record when it names another commit, and refuses when that commit is no longer the one that the function compared, so a deployment that ended meanwhile is not replaced by an older commit;
+4. refuses a cluster whose recorded digest differs from the digest of its own commit's cluster prerequisite scripts, `values-gke.yaml` and OpenTofu configuration, because a rollout changes none of them; `deploy` with that commit applies them and records the new digest;
+5. refuses a record with an image outside the registry of `images.platformServices` of the installed release;
+6. switches the hold's drain on and waits for the session gateways as `deploy` does, and fails without changing the release when a gateway still runs work after 30 minutes;
+7. rolls a release that an interrupted upgrade left pending back to the last deployed revision, and refuses a release that a removal left unfinished;
+8. runs `helm upgrade --reset-then-reuse-values --rollback-on-failure` with the chart of its image and one values file with the record's image pins and commit, so the values of the last release stay: the operator's, the cluster facts and the GKE values;
+9. records the commit in the ConfigMap `heartwood-deployment`, because the release runs it from then on;
+10. waits until the platform's deployments are available, its stateful sets are rolled out and the Gateway is programmed;
+11. deletes the hold and records the outcome in the ConfigMap.
+
+Helm runs in the cluster, so the chart's lookups keep the credentials and the certificate authority of the first installation, as in an upgrade by `deploy`.
+A failed upgrade is rolled back to the last deployed revision.
+A rollout whose pod Kubernetes terminates, for example when its node is drained, stops Helm and deletes the hold; the next rollout rolls the pending release back.
+A pod that ends without that, such as one whose node is lost, leaves the hold until it ends two hours after it was taken, or until an operator deletes the ConfigMap.
+The ConfigMap keeps the deployed commit in `commit`, the digest of step 4 in `fingerprint`, and the last rollout in `rollout` with its commit, its `outcome` and, after a refusal of steps 1 to 7, the reason; any other failure is in the Job's log.
+A rollout writes the commit only under the hold, and its outcome as a key of its own; the digest is written by `deploy` alone.
+The revision of an upgrade that was interrupted or failed names a commit that Helm did not deploy, so the record keeps the commit of the last deployed revision until an upgrade succeeds.
+
+`deploy --continuous-deployment` installs these objects right after it installed or upgraded the release:
+
+| Object | Content |
+|---|---|
+| Namespace `heartwood-deployment` | Enforces the restricted Pod Security level |
+| ServiceAccount `heartwood-deployer` with the ClusterRoleBinding `heartwood-deployer` | The identity of the Job, with `cluster-admin`, because the chart holds cluster-wide roles and admission policies |
+| Role and RoleBinding `heartwood-deployment-function` | The service account `heartwood-deployment-function@PROJECT.iam.gserviceaccount.com` may create Jobs, read and delete the Job `heartwood-rollout` and read the ConfigMap `heartwood-deployment`, in this namespace only |
+| ValidatingAdmissionPolicy `heartwood-rollout-jobs` | Admits in the namespace only the Job `heartwood-rollout`, whose pod template meets the rules of `heartwood-rollout-pods` |
+| ValidatingAdmissionPolicy `heartwood-rollout-pods` | Admits in the namespace only pods that run as `heartwood-deployer` with one container of the image `heartwood-deployment` by digest from the registry of the release's platform services image, without a command, arguments, lifecycle hook or probe of its own, without init or ephemeral containers, with no variable but `HEARTWOOD_ROLLOUT_RECORD` and `HEARTWOOD_ROLLOUT_OVER` by value, and with no volume but empty directories and the volume `kube-api-access-*` with the ServiceAccount's token, the cluster's CA certificate and the namespace, which Kubernetes adds |
+| ValidatingAdmissionPolicy `heartwood-rollout-connections` | Refuses in the namespace, to everyone, the subresources `pods/exec`, `pods/attach`, `pods/portforward` and `pods/proxy`, with which the Kubernetes API runs a command in, attaches to, forwards a port of or proxies a request to a pod, because the pod of a rollout holds the token of `heartwood-deployer` |
+| ConfigMap `heartwood-deployment` | The commit of `deployment.commit` of the last revision of the release that Helm deployed and the digest of what a rollout leaves as it is |
+
+The three policies have the failure policy `Fail`.
+The command installs the namespace and the policies first, and the ServiceAccount and the function's rights only once the API server refuses a Job of another shape, because a new policy takes effect a moment after its creation.
+The image's repository follows from `images.platformServices` of the release, which has to be the published `heartwood-platform-services` image.
+A release whose values name no commit records none, and no rollout starts until a deployment with the values of `publish_images.py values`.
+`deploy` installs the images of `--images` whichever commit is deployed and records their commit, so a deployment with the values of an older commit replaces a newer one that a rollout installed.
+A deployment without `--continuous-deployment` deletes the namespace, the ClusterRoleBinding and the policies, and says so when it removed them.
+
+### Deployment Function
+
+The function `heartwood-deployment`, deployed from `deployment/` by the [project setup](#deployments-from-github), starts [rollouts](#rollout).
+Cloud Run admits a request only with an identity token of a member with an invoker role, which the function's own policy gives to the deployment identity alone.
+The function decides what is deployed.
+
+`POST /deployments` takes a JSON object:
+
+| Field | Content |
+|---|---|
+| `environment` | The environment, which has to be the function's own |
+| `commit` | The full commit to deploy |
+| `images` | The digest of each image of the commit, by image name |
+| `record` | The text of the commit's record of published images, `published-images.json` |
+| `attestations` | One to 30 Sigstore bundles of the record's attestation, as `gh attestation download` writes them |
+| `github_token` | A GitHub token that may read the repository, with which the function compares the commits; the function sends it to GitHub alone |
+| `validate_only` | `true` checks everything and starts nothing |
+
+The function starts a rollout only after every check passes:
+
+1. The record names the commit, every image under the commit's tag by digest in the repository's registry, and no source ref, as a record from `main`.
+2. The digests of the request are exactly the record's.
+3. A bundle verifies against Sigstore's public instance, with a signing certificate that names the Native Qualification workflow of the repository on `refs/heads/main` as signer, the repository by name and by identifier, that ref and the commit, and with a statement that names the digest of the record.
+4. No rollout Job runs.
+5. The cluster's ConfigMap `heartwood-deployment` records a deployed commit; the first installation is the operator's.
+6. GitHub compares the requested commit as ahead of the deployed one.
+
+It then deletes a finished Job `heartwood-rollout` by its UID and creates the Job with the deployment image of the record, the record in `HEARTWOOD_ROLLOUT_RECORD`, the deployed commit that it compared in `HEARTWOOD_ROLLOUT_OVER` and the commit as an annotation.
+The Job has one name, so of two requests at once one is refused.
+The function reads the Job before the deployed commit and deletes only the Job it read, so a rollout that ran in between is not replaced by an older commit.
+A request for the deployed commit starts nothing.
+
+| Answer | Status | Meaning |
+|---|---|---|
+| `outcome` `started` | 202 | The rollout Job was created |
+| `outcome` `deployed` | 200 | The commit is the deployed one |
+| `outcome` `valid` | 200 | With `validate_only`: every check passed |
+| `error` `invalid-request`, `environment`, `invalid-record` | 400 | The request or its record is malformed or for another environment |
+| `error` `invalid-request` | 413 | The request is larger than 1 MiB |
+| `error` `not-found`, `method-not-allowed` | 404, 405 | Another path than `/deployments`, or another method than `GET` and `POST` |
+| `error` `unverified-record` | 403 | No bundle attests the record for the commit |
+| `error` `commit-not-in-record`, `digest-not-in-record` | 409 | The commit or a digest is not the record's |
+| `error` `no-deployed-commit` | 409 | The cluster records no deployed commit |
+| `error` `older`, `diverged` | 409 | The commit is behind the deployed one, or not a descendant of it |
+| `error` `running` | 409 | A rollout runs |
+| `error` `github-unavailable`, `verification-unavailable`, `cluster-unavailable` | 502 | GitHub, Sigstore's trust root or the cluster did not answer as expected |
+
+`GET /deployments` answers with `deployed`, the deployed commit, and `rollout`, the last rollout Job with its `commit`, its `state` (`running`, `succeeded` or `failed`) and, for a rollout that refused its cluster, the `reason`.
+
+The function reads the cluster's DNS-based endpoint from the GKE API and calls the Kubernetes API there with its own access token, which Google's metadata server issues; it holds no key and no kubeconfig.
+In the cluster it may create, read and delete the Job and read the ConfigMap, as [Rollout](#rollout) lists, and the admission policies there admit only the Job of the published deployment image.
+Its log names each refusal and each started commit, and no token and no request body.
+
 ## Suspend and Resume
 
 > [!WARNING]
@@ -118,6 +309,7 @@ python3 reference-platform/tools/gke_deployment.py resume --project PROJECT
 ```
 
 `suspend` removes every node of the cluster and keeps the cluster, the disks of the platform's volumes, the reserved address, the load balancer and every Kubernetes object.
+While another command holds the platform with the [update hold](#update-hold), it stops before it asks and names the holder.
 It shows the project's resources with their estimated cost and the node pools it changes, and asks before it changes anything.
 It then disables autoscaling of every node pool, so the autoscaler cannot add a node to one pool while another is resized, and resizes the pools' managed instance groups to zero through Compute Engine, as the [spend limit](#spend-limit) function resizes them, because GKE's own resize of a node pool to zero has replaced the pool's node instead of removing it.
 It waits until the instance groups hold no instance, and fails when the target size of a group was raised again meanwhile.
@@ -125,7 +317,8 @@ It ends with an inventory of the project, each resource with its estimated cost,
 The cost of what stays continues: the cluster management fee, the disks, the address and the forwarding rule.
 With a [backup plan](#backup-and-restore), `suspend` pauses the plan's schedule, because a cluster without nodes takes no backup, and `resume` continues it; the spend limit function does not pause it, so backups fail until `suspend` runs, which pauses it also when no node is left, or the cluster is resumed.
 
-`resume` shows the project's resources and the estimated cost of the running deployment, and asks before it enables autoscaling of each node pool again with the bounds of the OpenTofu state.
+While another command holds the platform with the [update hold](#update-hold), `resume` stops before it asks and names the holder, because it starts writers that a backup stopped; when the cluster has an installed release, it starts them under a hold of its own once a node is ready, and stops there when another command took the hold meanwhile; running `resume` again continues.
+It shows the project's resources and the estimated cost of the running deployment, and asks before it enables autoscaling of each node pool again with the bounds of the OpenTofu state.
 The autoscaler then adds nodes for the platform's pending pods.
 When no node is ready within six minutes, the command resizes the instance groups of each pool whose lower bound is above zero, the `system` pool, to that bound.
 It waits until the platform is healthy as `deploy` does: the deployments are available, the stateful sets are rolled out, the Gateway is programmed with its load balancer at the reserved address, and a TLS handshake with the console host completes.
@@ -186,10 +379,18 @@ python3 reference-platform/tools/gke_deployment.py backup --project PROJECT
 ```
 
 `backup` takes a backup that is exact across the stores.
+While another command holds the platform with the [update hold](#update-hold), it stops before it asks and names the holder.
+It takes the update hold itself until the platform's writers run again, so no deployment, rollout or resumption starts them while the backup is taken.
 It asks, and then stops the console, the control service, every session's gateway, the job and data services, the model proxy, Keycloak, the object store and PostgreSQL, takes a backup under the plan, checks that it succeeded and holds the Secrets and a volume of every bound claim, starts the platform again and waits until it is healthy.
+A gateway that stops revokes its session's worker first, within the pod's grace period of 420 seconds, and the command waits up to 480 seconds for the gateways to end.
+It then reads the journals on the volume of every session gateway, also of sessions stopped before, with pods that mount 20 volumes read only at a time, and stops without a backup when a journal does not end with its worker revoked or ends with an unfinished append, naming the session and the conversation.
+It also stops without a backup when the volume of a session gateway is being deleted or is in a phase other than bound or pending, because its journals cannot be read.
+The gateway revokes a worker of its own infrastructure when the session is launched again.
+In a cluster restored from a backup, launching the session again lets its gateway record that the earlier infrastructure was removed, with the ConfigMap `heartwood-restore`.
+Any other worker that ran on other infrastructure needs the steps of [`HW-WORKER-002`](../../../documentation/reference/troubleshooting.md#hw-worker-002-worker-attempt-ran-on-other-sandbox-infrastructure); the backup can be repeated afterwards.
 The platform is unavailable meanwhile: turns in progress end as after a [suspension](../../README.md#suspension), sessions read as stopped until their researchers launch them again, and a batch task that writes results meanwhile can fail.
 The platform also starts again when the backup fails or the command is interrupted, and the command then deletes that backup, which is not exact; when it cannot, it names the backup.
-Writers that a backup left stopped, for example when its machine stopped, are started by the next `backup`, `deploy` or `resume`.
+Writers that a backup left stopped, for example when its machine stopped, are started by the next `backup`, rollout, or `deploy` or `resume` of a cluster with an installed release, each under its update hold.
 The command prints the backup's name and the time at which its retention ends.
 
 ### Restore
@@ -204,12 +405,13 @@ python3 reference-platform/tools/gke_deployment.py deploy --project PROJECT \
 The command:
 
 1. reads the backup and stops before any change when it did not succeed, holds no Secrets or volume data, lacks one of the two namespaces or holds no volume of the control service's database or of PostgreSQL;
-2. takes the kept plan into the OpenTofu state and plans the cluster at the Kubernetes minor version of the backup's cluster, because Backup for GKE restores into the backup's minor version or one of up to three minor versions above it; when the release channel no longer offers that version, it plans the lowest offered one in that range, and it stops before any change when the channel offers none;
+2. plans the import of the kept plan into the OpenTofu state when the state does not hold it, which the apply after the question performs, and plans the cluster at the Kubernetes minor version of the backup's cluster, because Backup for GKE restores into the backup's minor version or one of up to three minor versions above it; when the release channel no longer offers that version, it plans the lowest offered one in that range, and it stops before any change when the channel offers none;
 3. shows the cost, the changes and the backup with its time, and asks;
 4. creates the cluster and installs the prerequisites as `deploy` does;
 5. stops when the cluster already holds the release or a volume claim of the platform, or runs a minor version below the backup's or more than three above it; Backup for GKE refuses the restore into a version that it does not support;
 6. creates the two namespaces, pauses the plan's schedule, and creates a restore plan and a restore, which brings back the volume claims of both namespaces with their volumes, the Secrets of `heartwood-platform` and the realm file `keycloak-realm`, and checks that every claim is bound and the Secrets exist;
 7. stops when the chart of this checkout, the issuer or the PostgreSQL image differs from what the restored objects record;
+   it then writes the ConfigMap `heartwood-restore` with the backup's name and completion time, which states that the backup's cluster no longer exists, and stops instead when the cluster holds a session namespace `hw-s-*`;
 8. installs the chart, waits until the platform is healthy, deletes the restore plan, continues the plan's schedule and names the projects that mount a dataset version.
 
 Nothing else comes from the backup: no pod, Job, Service, route, policy or cluster-scoped object.
@@ -224,7 +426,9 @@ Once the platform runs, later runs leave `--restore` out; a run with it is refus
 After a restore:
 
 - every session reads as stopped; a launch creates its namespace again and gives it a new worker key that carries the spending of the earlier one;
-- a turn that ran at the backup reads as interrupted, with the outcome of its approved actions unknown, and no approved action is sent again; the researcher continues in a new conversation;
+- a turn that ran at the backup reads as interrupted, with the outcome of its approved actions unknown, and no approved action is sent again; the researcher continues in a new conversation.
+  After an exact backup, the journal records the revocation of the turn's worker by the stopping gateway.
+  After a scheduled backup, the session's gateway records it at its first launch with the ConfigMap `heartwood-restore`, because the worker's cluster no longer exists;
 - a batch task that ran at the backup ends as failed, and its reservation is settled for the time until the loss was observed, at most its run time limit;
 - a session whose worker key was being replaced at the backup can refuse to launch, because the replacement cannot be completed in a new cluster; it can be deleted, which settles its reservation.
 
@@ -254,7 +458,9 @@ Backups are encrypted at rest with keys that Google manages, and Backup for GKE 
 python3 reference-platform/tools/gke_deployment.py remove --project PROJECT
 ```
 
-The command shows the project's resources with their estimated cost and asks before it deletes anything.
+While another command holds the platform with the [update hold](#update-hold), the command stops before it asks and names the holder.
+It shows the project's resources with their estimated cost and asks before it deletes anything.
+After the question it takes the hold itself, with its drain off, when the cluster has an installed release, and keeps it through the final backup of `--keep-backups` and the uninstallation, so no rollout starts the platform's writers again or upgrades the release meanwhile.
 It then:
 
 1. uninstalls the chart release;
@@ -276,7 +482,7 @@ When a resource of the deployment is left, the command names it and exits with a
 Unless `--keep-backups` is given, a backup plan or backup of the deployment that is left counts as well.
 The resources of the deployment are the cluster, the VMs and boot disks of its node pools, the disks that the Persistent Disk CSI driver created for volume claims in the platform's namespaces, the address `CLUSTER-gateway`, and the forwarding rules at that address or of the Service `envoy-gateway-system/heartwood-sessions-gateway`.
 A repeated run continues where an interrupted one stopped, and skips the steps in the cluster when the project's cluster list no longer contains the cluster or lists it as provisioning, stopping or failed.
-What the project setup created stays: the operator and spend limit service accounts, the state bucket, the budget and the spend limit function.
+What the project setup created stays: the operator, spend limit and deployment service accounts, the state bucket, the budget, the spend limit function, and the workload identity pool and the deployment function of a setup with `--deployment`.
 The Compute Engine and Kubernetes Engine APIs stay enabled, because other resources in the project can depend on them.
 `--yes` skips the question.
 
@@ -308,13 +514,17 @@ It then:
 - sets up the spend limit described below;
 - grants the operator `roles/gkebackup.viewer`, with which the cost check and a removal list the backup plans and backups of the project;
 - with `--backup`, enables the Backup for GKE API and grants the operator `roles/gkebackup.admin`, which a deployment with [backups](#backup-and-restore) needs; without `--backup`, it removes that role of the operator;
-- with `--dns-zone ZONE`, grants the operator `roles/dns.admin` on that Cloud DNS managed zone, and removes a binding of that role for the operator on the project; a signed-in account that is not Owner and holds neither `roles/dns.admin` nor `roles/iam.securityAdmin` on the project receives `roles/dns.admin`, which setting the zone's IAM policy needs.
+- with `--dns-zone ZONE`, grants the operator `roles/dns.admin` on that Cloud DNS managed zone, and removes a binding of that role for the operator on the project; a signed-in account that is not Owner and holds neither `roles/dns.admin` nor `roles/iam.securityAdmin` on the project receives `roles/dns.admin`, which setting the zone's IAM policy needs;
+- with `--deployment ENVIRONMENT`, prepares [deployments from GitHub](#deployments-from-github);
+- with `--qualification`, prepares the [GKE qualification from GitHub](#gke-qualification-from-github).
 
 The command lists every account, grant and resource it will add before it asks.
-It grants only the roles that are missing, enables only the APIs that are disabled, and creates only what does not exist, so a repeated run changes nothing that is in place.
+It adds missing bindings, enables disabled APIs and creates resources that do not exist.
 `--yes` skips the question.
 The command stops before any change when `gcloud` impersonates a service account, through `CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT` or the `auth/impersonate_service_account` property, because it runs as your own account.
 The command ends with a line that states whether the spend limit is active, and exits with a non-zero status when a requested spend limit is not active.
+With `--deployment`, a further line states whether the deployment function is deployed, and the status is non-zero when it is not.
+With `--qualification`, a further line states whether the qualification's GitHub environment can sign in to the project, and the status is non-zero when it cannot.
 
 ### Grants
 
@@ -331,6 +541,16 @@ The command ends with a line that states whether the spend limit is active, and 
 | `heartwood-spend-limit` | `roles/container.clusterAdmin`, `roles/compute.instanceAdmin.v1`, `roles/run.invoker` | Project |
 | `heartwood-spend-limit-build` | `roles/cloudbuild.builds.builder` | Project |
 | Pub/Sub service agent of the project | `roles/iam.serviceAccountTokenCreator`, which projects created before April 2021 need for push deliveries | `heartwood-spend-limit` |
+| Tokens of the workload identity pool `github` with the environment of `--deployment` | `roles/iam.workloadIdentityUser` | `heartwood-deployment` |
+| `heartwood-deployment` | `roles/run.invoker`, as the only member of that role in the function's own policy | The function `heartwood-deployment` |
+| `heartwood-deployment-function` | The custom role `heartwoodDeploymentFunction` with `container.clusters.get` and `container.clusters.connect` | Project |
+| `heartwood-deployment-build` | `roles/cloudbuild.builds.builder` | Project |
+| Signed-in account | `roles/iam.workloadIdentityPoolAdmin`, `roles/iam.roleAdmin` and `roles/run.admin` with `--deployment`, when it is not Owner | Project |
+| Tokens of the workload identity pool `github` with the environment `gke-qualification` | `roles/iam.workloadIdentityUser`, with `--qualification` | `heartwood-qualification` |
+| `heartwood-qualification` | The custom role `heartwoodQualification` with `container.clusters.get` and `container.clusters.connect`, with `--qualification` | Project |
+| `heartwood-qualification` | `roles/artifactregistry.writer`, with `--qualification` | The repository `heartwood-qualification` |
+| `heartwood-reference-nodes`, the nodes' service account that OpenTofu creates | `roles/artifactregistry.reader`, with `--qualification` | The repository `heartwood-qualification` |
+| Signed-in account | `roles/iam.workloadIdentityPoolAdmin`, `roles/iam.roleAdmin` and `roles/artifactregistry.admin` with `--qualification`, when it is not Owner | Project |
 
 With its own roles, the operator can create and change clusters, node pools, VMs, networks, disks and load balancers, create service accounts, enable APIs, read logs, and list, read and write objects in the OpenTofu state bucket.
 Setup preserves pre-existing unconditional grants. On an existing project, verify state access under the condition and remove any broader storage grants separately.
@@ -339,12 +559,84 @@ These limits apply to the operator's own roles only.
 Service Account Admin and Service Account User on the project let the operator act as every service account of the project and use that account's roles, so its effective access includes the roles of all service accounts in the project.
 In many projects, the Compute Engine default service account holds Editor, and the operator can then use Editor through it.
 
-The command removes no grant other than a project binding of `roles/dns.admin` for the operator, which `--dns-zone` replaces with the zone grant.
-A project that was prepared with broader operator roles keeps them until they are removed by hand.
-A conditional binding of a role next to an unconditional binding of the same role for the same member has no effect, because the unconditional binding already grants the role.
+Setup adds the conditional Project IAM Admin binding even if `heartwood-operator` already has an unconditional binding for that role.
+The unconditional binding stays in place and continues to allow changes to other project roles.
+Before removing it manually, verify that the operator has a separate binding that limits changes to `roles/container.defaultNodeServiceAccount`.
 
 The command reads only direct bindings of the signed-in account.
 An account that is Owner through a group, a folder or the organization still receives the three roles of its row, which add no access that Owner lacks.
+
+### Deployments From GitHub
+
+`setup --deployment ENVIRONMENT` lets the deployment workflow of the repository deploy the platform to this project from the GitHub environment of that name, without a stored credential.
+The environments, the ref of the workflow runs that may deploy each and the workflow that calls the deployment workflow for each are in `DEPLOYMENT_ENVIRONMENTS` of `gke_project.py`: `dev` from `continuous-deployment.yml` on `refs/heads/main`.
+The command creates:
+
+- the workload identity pool `github` with the provider `heartwood` for tokens of `https://token.actions.githubusercontent.com` ([workload identity federation](../../../documentation/reference/glossary.md));
+- the service account `heartwood-deployment`, the deployment identity, which tokens of the pool with the environment may act as, and whose only role is the invoker role on the deployment function;
+- the service account `heartwood-deployment-function`, as which the [deployment function](#deployment-function) runs, with a custom role that lets it read the project's clusters and connect to their DNS-based endpoint, and no other role;
+- the service account `heartwood-deployment-build`, which builds the function;
+- the Cloud Run function `heartwood-deployment` in `us-central1`, which admits only callers with an invoker role.
+
+The provider accepts a token only under this condition, which the command shows before it asks and sets again when it differs:
+
+```text
+assertion.repository_id == '1292868982' && assertion.repository_owner_id == '286150337' && assertion.environment == 'dev' && assertion.ref == 'refs/heads/main' && assertion.job_workflow_ref == 'SchmiedmayerLab/heartwood/.github/workflows/platform-deployment.yml@refs/heads/main' && assertion.workflow_ref == 'SchmiedmayerLab/heartwood/.github/workflows/continuous-deployment.yml@refs/heads/main'
+```
+
+The numeric identifiers name the repository and its owner also after a rename, the environment claim is present only in a job that GitHub admitted to that environment, the job's workflow reference names the reusable deployment workflow on the environment's ref, and the run's workflow reference names the workflow that calls it.
+The provider names no audience of its own, so it accepts only tokens that were requested for its resource name.
+The command removes every other member from the invoker role in the function's own policy, and stops before any change when the pool, the provider or the role is deleted or disabled or the provider names audiences or signing keys of its own.
+A member with an invoker role on the whole project can call the function as well: `heartwood-spend-limit`, whose role the spend limit grants on the project, and accounts with Owner or Editor.
+The function checks every request in the same way, whoever sends it.
+It ends with the values for the variables of the GitHub environment:
+
+| Variable | Value |
+|---|---|
+| `WORKLOAD_IDENTITY_PROVIDER` | The resource name of the provider, `projects/NUMBER/locations/global/workloadIdentityPools/github/providers/heartwood` |
+| `DEPLOYMENT_SERVICE_ACCOUNT` | `heartwood-deployment@PROJECT.iam.gserviceaccount.com` |
+| `DEPLOYMENT_FUNCTION_URL` | The address of the function |
+
+A run without `--deployment` leaves this setup as it is.
+The function runs the source of the commit from which it was set up, with that commit's list of published images.
+After a change to `deployment/` or to the checks of a record in `publish_images.py`, such as a further published image, run the setup again; until then the function refuses records of the new form with `invalid-record`.
+
+### GKE Qualification From GitHub
+
+`setup --qualification` lets the [GKE qualification workflow](../../../.github/workflows/gke-qualification.yml) sign in to this project from the GitHub environment `gke-qualification`, without a stored credential.
+The workflow qualifies a release candidate on the project's cluster, as [Release Qualification on GKE](../../README.md#release-qualification-on-gke) describes.
+The command creates:
+
+- the workload identity pool `github`, unless [deployments from GitHub](#deployments-from-github) created it, with the provider `heartwood-qualification` for tokens of `https://token.actions.githubusercontent.com`;
+- the service account `heartwood-qualification`, which tokens of the pool with the environment `gke-qualification` may act as, with a custom role that lets it read the project's clusters and connect to their DNS-based endpoint;
+- the Docker repository `heartwood-qualification` of Artifact Registry in `us-central1`, which holds the qualification's own test images and deletes each image 14 days after it was pushed; the service account may write to it, and the service account of the cluster's nodes may read it.
+
+The provider accepts a token only under this condition, which the command shows before it asks and sets again when it differs:
+
+```text
+assertion.repository_id == '1292868982' && assertion.repository_owner_id == '286150337' && assertion.environment == 'gke-qualification' && assertion.ref == 'refs/heads/main' && assertion.job_workflow_ref == 'SchmiedmayerLab/heartwood/.github/workflows/gke-qualification.yml@refs/heads/main' && assertion.workflow_ref == 'SchmiedmayerLab/heartwood/.github/workflows/gke-qualification.yml@refs/heads/main'
+```
+
+The nodes' service account exists only once the cluster is [deployed](#deploy); before that the command grants it nothing, states that the nodes cannot pull from the repository, and exits with a non-zero status, so run it again after the deployment and after a deployment that created the cluster anew.
+The provider names no audience of its own, and the command stops before any change when the pool, the provider or the role is deleted or disabled or the provider names audiences or signing keys of its own.
+What the service account may do in a cluster follows from Kubernetes RBAC alone.
+The qualification installs chart values, launches a session and creates cluster-wide objects around it, which needs the rights of `cluster-admin`.
+[`deploy --qualification`](#deploy) binds `cluster-admin` to `heartwood-qualification@PROJECT.iam.gserviceaccount.com` in the ClusterRoleBinding `heartwood-qualification`, which stays between runs, and a deployment without the option removes it.
+The provider accepts every job of the qualification workflow on main in the environment `gke-qualification`; the environment's required reviewers decide which of those jobs start.
+Right after the checkout, the workflow therefore stops unless the environment requires reviewers, does not let administrators bypass them, and one of them approved the run, which it reads through the GitHub API with the job's token; it reports whether self-review is allowed.
+It also stops before it builds images when the service account may not administer the cluster or kubectl cannot check it.
+
+The command ends with the values for the variables of the GitHub environment:
+
+| Variable | Value |
+|---|---|
+| `WORKLOAD_IDENTITY_PROVIDER` | The resource name of the provider, `projects/NUMBER/locations/global/workloadIdentityPools/github/providers/heartwood-qualification` |
+| `QUALIFICATION_SERVICE_ACCOUNT` | `heartwood-qualification@PROJECT.iam.gserviceaccount.com` |
+| `QUALIFICATION_REGISTRY` | `us-central1-docker.pkg.dev/PROJECT/heartwood-qualification` |
+| `GKE_PROJECT`, `GKE_LOCATION`, `GKE_CLUSTER` | The project and the zone and name of the cluster of this configuration by default, `us-central1-a` and `heartwood-reference` |
+
+A run without `--qualification` leaves this setup as it is.
+The repository is billed for its stored images.
 
 ### Operator Credentials
 
@@ -433,12 +725,12 @@ A notification is accepted for 30 minutes after it was sent and its invocation c
 | DNS records | With `dns_zone`, A records in that Cloud DNS zone for `dns_name`, `id.<dns_name>` and `*.sessions.<dns_name>`, each with the Gateway address |
 | DNS-01 identity | With `dns_zone`, the service account `CLUSTER-dns01` with `roles/dns.admin` on that zone only, which the Kubernetes service account `cert-manager/cert-manager` uses through Workload Identity to answer the DNS-01 challenges of the platform's certificate |
 | Node identity | Dedicated service account with the role `roles/container.defaultNodeServiceAccount` only |
-| Access | Nodes have public addresses; the control plane endpoint accepts authenticated requests from any address |
+| Access | Nodes have public addresses; the address of the control plane accepts connections from the nodes and the ranges of `control_plane_allowlist` only, and its DNS-based endpoint accepts requests that IAM authorizes, as [Control Plane Access](#control-plane-access) describes |
 | Backup plan | With `backup_enabled`, the Backup for GKE agent in the cluster and a backup plan in the cluster's region, named after the cluster, for the namespaces `heartwood-platform` and `heartwood-sessions` with Secrets and volume data, on `backup_cron_schedule` with `backup_retain_days`; no restore plan, which `gke_deployment.py` creates and deletes for a restore |
 | APIs | Compute Engine and Kubernetes Engine, left enabled on removal |
 
 The configuration creates no service account keys.
-Variables in `variables.tf` set the project, region, zone, cluster name, machine types, autoscaler bounds, pod process limit, the optional DNS zone and name, the Kubernetes minor version at which the cluster is created, and the backup plan with its schedule and retention.
+Variables in `variables.tf` set the project, region, zone, cluster name, machine types, autoscaler bounds, pod process limit, the control plane allowlist, the optional DNS zone and name, the Kubernetes minor version at which the cluster is created, and the backup plan with its schedule and retention and a kept plan to import.
 The chart values for this cluster are in `../../chart/heartwood-platform/values-gke.yaml`.
 
 ## Cost Check
@@ -459,9 +751,10 @@ The billing reports in the Google Cloud console remain the reference for the act
 ## Checks
 
 Continuous integration checks the configuration offline with `tofu fmt -check`, `tofu validate` and `tofu test`, which contact no cloud provider.
-The tests in `tests/` plan the configuration against a mock Google provider and check its network policy enforcement, Workload Identity, node metadata, node service account role, GPU node pool, pod process limit, Gateway address, DNS records, DNS-01 identity, the backup plan and the absence of service account keys and restore plans.
-The tests of `gke_project.py`, `gke_deployment.py`, the cluster prerequisite scripts and the spend limit function in `spend-limit/` run against simulated Google Cloud, Backup for GKE, OpenTofu, Kubernetes and Helm interfaces.
+The tests in `tests/` plan the configuration against a mock Google provider and check its network policy enforcement, Workload Identity, node metadata, node service account role, GPU node pool, pod process limit, Gateway address, DNS records, DNS-01 identity, control plane access, the backup plan and the absence of service account keys and restore plans.
+The tests of `gke_project.py`, `gke_deployment.py`, the cluster prerequisite scripts, the spend limit function in `spend-limit/` and the deployment function in `deployment/` run against simulated Google Cloud, Backup for GKE, OpenTofu, Kubernetes, Helm, GitHub and Sigstore interfaces.
 The restore stage of the cluster tests restores the platform's state into a new kind cluster with a [test tool](../../README.md#restore-stage) in place of Backup for GKE.
+[`test_rollout_admission.py`](../../tests/cluster/test_rollout_admission.py) installs the rights and admission policies of [rollouts](#rollout) on the kind cluster and sends the function's Job and Jobs of other shapes as the function's user, and pods of other shapes and connections to pods of the namespace as the cluster administrator.
 
 ## Individual Steps
 
@@ -470,9 +763,10 @@ The first steps of the deploy command can also be run one at a time from the rep
 ```bash
 tofu -chdir=reference-platform/infrastructure/gke init -backend-config=bucket=PROJECT-heartwood-state
 tofu -chdir=reference-platform/infrastructure/gke apply -var project_id=PROJECT
-gcloud container clusters get-credentials heartwood-reference --zone us-central1-a --project PROJECT
+gcloud container clusters get-credentials heartwood-reference --location us-central1-a --project PROJECT --dns-endpoint
 bash reference-platform/cluster/install-prerequisites.sh CONTEXT --load-balancer ADDRESS
-bash reference-platform/cluster/check-node-requirements.sh CONTEXT 4096
+bash reference-platform/cluster/check-node-requirements.sh CONTEXT 4096 \
+  "$(gcloud container node-pools describe system --cluster heartwood-reference --location us-central1-a --project PROJECT --format='value(config.kubeletConfig.podPidsLimit)')"
 ```
 
 OpenTofu keeps the state in the state bucket, which keeps earlier versions of it.

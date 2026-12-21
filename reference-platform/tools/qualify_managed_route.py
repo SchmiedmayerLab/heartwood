@@ -348,12 +348,14 @@ def store_key(context: str, key: str) -> None:
 def deployed_images(values: dict[str, Any]) -> dict[str, str]:
     """Return the image references of the installation's user-supplied values.
 
+    They include the commit that deployment.commit names, which published values set.
     The lists of staging images and of the worker programs that may send the route's key
     are written as JSON.
     """
     control = values.get("control", {})
     images = {f"images.{name}": str(value) for name, value in values.get("images", {}).items()}
     images["control.worker.image"] = str(control.get("worker", {}).get("image", ""))
+    images["deployment.commit"] = str(values.get("deployment", {}).get("commit", ""))
     images["control.modelRoute.binaries"] = json.dumps(
         control.get("modelRoute", {}).get("binaries", [])
     )
@@ -1175,7 +1177,8 @@ def record(arguments: argparse.Namespace) -> None:
 
     The record of published images must carry its attestation and name the checkout's
     commit, and the installation must pin each of its images and its worker's interpreter,
-    stage the worker image alone and set no other image.
+    name its commit in deployment.commit, stage the worker image alone and set no other
+    image.
     """
     commit = _clean_checkout()
     path: Path = arguments.published_images

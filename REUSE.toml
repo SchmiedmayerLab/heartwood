@@ -42,6 +42,8 @@ path = [
     "packages/webui/package.json",
     "packages/webui/package-lock.json",
     "packages/webui/tsconfig.json",
+    "reference-platform/chart/heartwood-platform/files/keycloak-theme/login/resources/css/*.css",
+    "reference-platform/chart/heartwood-platform/files/keycloak-theme/login/resources/js/*.js",
 ]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 Stanford University and the project authors (see CONTRIBUTORS.md)"

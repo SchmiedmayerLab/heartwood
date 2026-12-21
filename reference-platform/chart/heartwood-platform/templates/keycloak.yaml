@@ -6,6 +6,17 @@ SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CO
 SPDX-License-Identifier: MIT
 */ -}}
 
+{{- /*
+The data of the ConfigMap keycloak-theme: each file under files/keycloak-theme, keyed by
+its path with underscores for its slashes, in the sorted order of the paths.
+*/ -}}
+{{- define "heartwood.keycloakTheme" -}}
+{{- range $path, $_ := .Files.Glob "files/keycloak-theme/**" }}
+{{ trimPrefix "files/keycloak-theme/" $path | replace "/" "_" }}: |-
+  {{- $.Files.Get $path | nindent 2 }}
+{{- end }}
+{{- end }}
+
 apiVersion: v1
 kind: Secret
 metadata:
@@ -80,6 +91,19 @@ data:
   heartwood-realm.json: |
     {{- include "heartwood.realm" . | nindent 4 }}
 ---
+# The Heartwood login and email themes, the files under files/keycloak-theme, which
+# Keycloak reads from /opt/keycloak/themes/heartwood. A key is the file's path with
+# underscores for its slashes; the volume puts each key back at its path.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: keycloak-theme
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "heartwood.labels" . | nindent 4 }}
+data:
+  {{- include "heartwood.keycloakTheme" . | nindent 2 }}
+---
 apiVersion: v1
 kind: Service
 metadata:
@@ -115,6 +139,8 @@ spec:
         {{- include "heartwood.selector" (dict "context" . "component" "keycloak") | nindent 8 }}
       annotations:
         checksum/realm: {{ include "heartwood.realm" . | sha256sum }}
+        # Keycloak caches the theme's templates, so a changed theme restarts it.
+        checksum/theme: {{ include "heartwood.keycloakTheme" . | sha256sum }}
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
@@ -231,6 +257,9 @@ spec:
             - name: tls
               mountPath: /opt/keycloak/conf/tls
               readOnly: true
+            - name: theme
+              mountPath: /opt/keycloak/themes/heartwood
+              readOnly: true
             {{- if .Values.keycloak.identityProvider.alias }}
             - name: vault
               mountPath: /opt/keycloak/vault
@@ -249,6 +278,15 @@ spec:
           secret:
             secretName: keycloak-tls
             defaultMode: 0440
+        - name: theme
+          configMap:
+            name: keycloak-theme
+            items:
+              {{- range $path, $_ := .Files.Glob "files/keycloak-theme/**" }}
+              {{- $file := trimPrefix "files/keycloak-theme/" $path }}
+              - key: {{ $file | replace "/" "_" }}
+                path: {{ $file }}
+              {{- end }}
         {{- with .Values.keycloak.identityProvider }}
         {{- if .alias }}
         # The operator's Secret with the identity provider's client secret, under the
