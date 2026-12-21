@@ -116,10 +116,13 @@ INCLUDED = (
     Selector("ConfigMap", PLATFORM, REALM),
 )
 # Helm's release records, so that the chart is installed and not upgraded from a manifest
-# of the lost cluster, and the public certificate, which is issued again.
+# of the lost cluster, and the public TLS certificates, which have separate lifecycles.
 EXCLUDED = (
     Selector("Secret", PLATFORM, labels=(("owner", "helm"),)),
     Selector("Secret", PLATFORM, "heartwood-public-tls"),
+    Selector("Secret", PLATFORM, "heartwood-public-tls-staging"),
+    # cert-manager gives each temporary issuance key a generated Secret name.
+    Selector("Secret", PLATFORM, labels=(("cert-manager.io/next-private-key", "true"),)),
 )
 
 

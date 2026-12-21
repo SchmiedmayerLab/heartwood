@@ -122,7 +122,7 @@ kubeconfig that ``KUBECONFIG`` selects. ``rollout`` runs ``kubectl`` and ``helm`
 ServiceAccount of its pod.
 
 Usage: gke_deployment.py deploy --project ID --images VALUES [--values FILE]...
-           [--dns-zone ZONE --dns-name NAME [--staging-certificate]]
+           [--dns-zone ZONE --dns-name NAME [--staging-certificate | --initialize-certificate]]
            [--control-plane-allowlist CIDR]... [--continuous-deployment] [--qualification]
            [--backup [--backup-schedule CRON] [--backup-retain-days DAYS]
            [--restore BACKUP]] [--provider-client-secret SECRET]
@@ -145,19 +145,24 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import signal
 import socket
 import ssl
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+import gke_tls_access
+import gke_tls_material
+import gke_tls_store
 import platform_backup
 import publish_images
 from gke_backup import BackupService, cluster_minor, unusable, version_refusal
@@ -260,7 +265,9 @@ def cluster_fingerprint() -> str:
     chart and the OpenTofu configuration. ``deploy`` records it, and ``rollout`` upgrades
     only a cluster whose record equals the digest of its own commit.
     """
-    digest = hashlib.sha256()
+    # Existing installations need an operator deployment to configure the
+    # certificate project and check the workload's access before chart rollouts.
+    digest = hashlib.sha256(b"public-tls-store-v1\0")
     sources = [
         CLUSTER_SCRIPTS / "prerequisites.sh",
         CLUSTER_SCRIPTS / "install-prerequisites.sh",
@@ -403,6 +410,7 @@ class Options:
     dns_zone: str = ""
     dns_name: str = ""
     staging_certificate: bool = False
+    initialize_certificate: bool = False
     # The object prefix of the OpenTofu state in the state bucket; empty keeps the state at
     # the bucket's root.
     state_prefix: str = ""
@@ -623,7 +631,9 @@ class Deployment:
         name = self.options.dns_name
         if name:
             gateways["sessionDomain"] = f"sessions.{name}"
-            gateways["gateway"]["certificateSecret"] = CERTIFICATE_SECRET
+            gateways["gateway"]["certificateSecret"] = self.certificate()["spec"]["secretName"]
+            if not self.options.staging_certificate:
+                values["deployment"] = {"certificateProject": self.options.project}
             values["console"] = {"host": name}
             values["keycloak"] = {"url": f"https://id.{name}"}
         return values
@@ -631,17 +641,246 @@ class Deployment:
     def certificate(self) -> dict[str, Any]:
         """Return the Certificate of the console, sign-in and session hosts."""
         name = self.options.dns_name
+        suffix = "-staging" if self.options.staging_certificate else ""
         issuer = "letsencrypt-staging" if self.options.staging_certificate else "letsencrypt"
         return {
             "apiVersion": "cert-manager.io/v1",
             "kind": "Certificate",
-            "metadata": {"name": CERTIFICATE, "namespace": NAMESPACE},
+            "metadata": {"name": CERTIFICATE + suffix, "namespace": NAMESPACE},
             "spec": {
-                "secretName": CERTIFICATE_SECRET,
+                "secretName": CERTIFICATE_SECRET + suffix,
                 "issuerRef": {"kind": "ClusterIssuer", "name": issuer},
                 "dnsNames": [name, f"id.{name}", f"*.sessions.{name}"],
             },
         }
+
+    def _check_certificate_mode(self, context: str) -> None:
+        """Do not leave a production issuer active on a test installation."""
+        trusted = self.options.dns_name and not self.options.staging_certificate
+        if trusted:
+            binding = self._captured(
+                *self._kubectl(
+                    context,
+                    "get",
+                    "clusterrolebinding",
+                    QUALIFICATION,
+                    "--ignore-not-found",
+                    "-o",
+                    "name",
+                )
+            )
+            if binding.strip():
+                raise SetupError("Remove qualification access before enabling public TLS.")
+            if self._release(context):
+                deployed = self._release_values(context).get("deployment") or {}
+                if deployed.get("certificateProject") != self.options.project:
+                    raise SetupError("Remove the test installation before enabling public TLS.")
+            return
+        if self._public_secret(context) is not None:
+            raise SetupError("Remove the trusted installation before using test certificates.")
+        if self._public_issuer(context):
+            raise SetupError("Remove the public Certificate before using test fixtures.")
+
+    def _public_issuer(self, context: str) -> str:
+        """Identify the managed Certificate independently of its Secret."""
+        crd = self._captured(
+            *self._kubectl(
+                context,
+                "get",
+                "crd",
+                "certificates.cert-manager.io",
+                "--ignore-not-found",
+                "-o",
+                "name",
+            )
+        )
+        if not crd.strip():
+            return ""
+        certificate = self._captured(
+            *self._kubectl(
+                context,
+                f"--namespace={NAMESPACE}",
+                "get",
+                "certificates.cert-manager.io",
+                CERTIFICATE,
+                "--ignore-not-found",
+                "-o",
+                "json",
+            )
+        )
+        if not certificate.strip():
+            return ""
+        spec = json.loads(certificate)["spec"]
+        issuer = str(spec["issuerRef"]["name"])
+        if spec["secretName"] != CERTIFICATE_SECRET or issuer not in (
+            "letsencrypt",
+            "letsencrypt-staging",
+        ):
+            raise SetupError("Cannot identify the managed public Certificate.")
+        return issuer
+
+    @contextmanager
+    def _retain_before_removal(self, context: str) -> Iterator[None]:
+        """Stop the dedicated issuer before reading the last renewal."""
+        if not context:
+            yield
+            return
+        issuer = self._public_issuer(context)
+        secret = self._public_secret(context)
+        if not issuer and secret is None:
+            yield
+            return
+        if secret is None:
+            raise SetupError("The public TLS Secret is missing.")
+        if issuer == "letsencrypt-staging":
+            if (
+                secret["metadata"].get("annotations", {}).get("cert-manager.io/issuer-name")
+                != issuer
+            ):
+                raise SetupError("The staging Certificate and its Secret disagree.")
+            yield
+            return
+        if not issuer:
+            # A retained pair without its Certificate has no active issuer.
+            self._persist_public_tls(context, removing=True)
+            yield
+            return
+        manager = self._kubectl(context, "--namespace=cert-manager")
+        deployment = json.loads(
+            self._captured(*manager, "get", "deployment", "cert-manager", "-o", "json")
+        )
+        spec = deployment["spec"]
+        replicas = int(spec["replicas"])
+        labels = spec["selector"]["matchLabels"]
+        if not labels:
+            raise SetupError("Cannot identify the cert-manager controller pods.")
+        selector = ",".join(f"{key}={value}" for key, value in sorted(labels.items()))
+        scale = [*manager, "scale", "deployment/cert-manager"]
+        self._streamed(*scale, "--replicas=0")
+        try:
+            for _ in range(60):
+                if not self._captured(
+                    *manager, "get", "pods", "--selector", selector, "-o", "name"
+                ).strip():
+                    self._persist_public_tls(context, removing=True)
+                    yield
+                    return
+                self.sleep(5)
+            raise SetupError("The cert-manager controller is still running.")
+        except BaseException:
+            self._streamed(*scale, f"--replicas={replicas}")
+            raise
+
+    def _check_tls_writer(self, context: str | None) -> None:
+        """Run the installed renewal writer once and require its authenticated check."""
+        name = f"heartwood-tls-check-{secrets.token_hex(6)}"
+        command = self._kubectl(context, f"--namespace={NAMESPACE}")
+        self._streamed(*command, "create", "job", name, "--from=cronjob/heartwood-public-tls")
+        self._streamed(
+            *command, "wait", "--for=condition=Complete", f"job/{name}", "--timeout=360s"
+        )
+
+    def _tls_store(self, domain: str) -> gke_tls_store.Store:
+        assert self.api is not None
+        return gke_tls_store.Store(self.options.project, domain, self.api)
+
+    def _public_secret(self, context: str) -> dict[str, Any] | None:
+        result = self.run(
+            self._kubectl(
+                context,
+                f"--namespace={NAMESPACE}",
+                "get",
+                "secret",
+                CERTIFICATE_SECRET,
+                "--ignore-not-found",
+                "--output=json",
+            )
+        )
+        if result.returncode:
+            raise SetupError("Cannot check the public TLS Secret.")
+        if not result.stdout.strip():
+            return None
+        try:
+            document: dict[str, Any] = json.loads(result.stdout)
+            if document["type"] != "kubernetes.io/tls":
+                raise ValueError
+            return document
+        except (ValueError, KeyError, TypeError):
+            raise SetupError("Invalid public TLS Secret.") from None
+
+    def _persist_public_tls(self, context: str, *, removing: bool = False) -> None:
+        """Require a confirmed copy before reporting success or deleting the cluster."""
+        secret = self._public_secret(context)
+        if secret is None:
+            raise SetupError("The public TLS Secret is missing.")
+        try:
+            annotations = secret["metadata"]["annotations"]
+            if annotations.get("cert-manager.io/issuer-name") != "letsencrypt":
+                raise ValueError
+            domain = self.options.dns_name
+            if removing:
+                hosts = annotations["cert-manager.io/alt-names"].split(",")
+                domain = min(hosts, key=len)
+            if not _DNS_NAME.fullmatch(domain):
+                raise ValueError
+            pair = {key: secret["data"][key] for key in ("tls.crt", "tls.key")}
+            store = self._tls_store(domain)
+            if store.load() != pair:
+                store.save(pair)
+            if removing:
+                store.confirm(pair)
+        except (KeyError, TypeError, ValueError, RuntimeError):
+            raise SetupError(
+                "Cannot confirm the public TLS certificate in Secret Manager."
+            ) from None
+
+    def _bootstrap_public_tls(self, context: str, work: Path) -> None:
+        """Create the Secret once before cert-manager sees its Certificate."""
+        domain = self.options.dns_name
+        store = self._tls_store(domain)
+        if self._public_secret(context) is not None:
+            self._persist_public_tls(context)
+            return
+        try:
+            pair = store.load()
+            store.confirm(pair)
+            if not pair:
+                if not self.options.initialize_certificate:
+                    raise SetupError(
+                        "The TLS store is empty. Check for a retained certificate "
+                        "before using --initialize-certificate for first issuance."
+                    )
+                return
+            if not gke_tls_material.reusable(pair, domain):
+                self.out("The stored public certificate is due for renewal.")
+                return
+        except (RuntimeError, ValueError):
+            raise SetupError("Cannot verify the stored public TLS certificate.") from None
+        namespace = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": NAMESPACE}}
+        if self._apply(context, "apply", namespace, work).returncode:
+            raise SetupError("Cannot prepare the public certificate namespace.")
+        annotations = {
+            "cert-manager.io/certificate-name": CERTIFICATE,
+            "cert-manager.io/issuer-name": "letsencrypt",
+            "cert-manager.io/issuer-kind": "ClusterIssuer",
+            "cert-manager.io/issuer-group": "cert-manager.io",
+            "cert-manager.io/alt-names": ",".join(self.certificate()["spec"]["dnsNames"]),
+        }
+        document = {
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "type": "kubernetes.io/tls",
+            "metadata": {
+                "name": CERTIFICATE_SECRET,
+                "namespace": NAMESPACE,
+                "annotations": annotations,
+            },
+            "data": pair,
+        }
+        # create cannot replace a concurrent renewal. Never store a last-applied copy.
+        command = self._kubectl(context, "create", "--filename=-")
+        if self.feed(command, json.dumps(document)).returncode:
+            raise SetupError("Cannot bootstrap the public TLS Secret.")
 
     def planned(self, plan: dict[str, Any]) -> tuple[list[Item], list[Item]]:
         """Estimate the deployment's cost from an OpenTofu plan.
@@ -960,7 +1199,7 @@ class Deployment:
                     f"--namespace={NAMESPACE}",
                     "wait",
                     "--for=condition=Ready",
-                    f"certificate/{CERTIFICATE}",
+                    f"certificate/{self.certificate()['metadata']['name']}",
                     "--timeout=900s",
                 )
             )
@@ -1612,6 +1851,10 @@ class Deployment:
         client secret is written or checked.
         """
         options = self.options
+        self._check_certificate_mode(context)
+        if options.dns_name and not options.staging_certificate:
+            # A previous Certificate can start issuing as soon as the controller starts.
+            self._bootstrap_public_tls(context, work)
         prerequisites = [
             "bash",
             str(CLUSTER_SCRIPTS / "install-prerequisites.sh"),
@@ -1679,6 +1922,8 @@ class Deployment:
         Secret that the chart values name for it, empty without an identity provider.
         """
         secret = self.options.provider_client_secret
+        if CERTIFICATE_SECRET in (secret, name):
+            raise SetupError("The public TLS Secret is reserved for certificates.")
         if not secret:
             return None
         if not name:
@@ -1818,6 +2063,46 @@ class Deployment:
                 files, outputs if "pod_address_range" in outputs else None, work
             )
             client_secret = self._read_client_secret(_client_secret_name(rendered))
+            trusted = bool(options.dns_name) and not options.staging_certificate
+            # Fixtures can run without --qualification. Check their access even
+            # before the qualification identity is granted cluster administration.
+            if (
+                trusted
+                or options.qualification
+                or "secretmanager.googleapis.com"
+                in self.gcloud.output(
+                    "services",
+                    "list",
+                    "--enabled",
+                    f"--project={options.project}",
+                    "--format=value(config.name)",
+                ).split()
+            ):
+                assert self.api is not None
+                gke_tls_access.check_access(options.project, self.api, trusted=trusted)
+            tls_changes = False
+            if trusted:
+                try:
+                    gke_tls_material.check_dependencies()
+                    stored = self._tls_store(options.dns_name).load()
+                except RuntimeError:
+                    raise SetupError(
+                        "Check the public TLS secret and its access in Secret Manager."
+                    ) from None
+                live = None
+                if "cluster_name" in outputs and _keeps_cluster(shown):
+                    live = self._public_secret(self.credentials(outputs))
+                if not stored and live is None and not options.initialize_certificate:
+                    raise SetupError(
+                        "Empty TLS store. Verify recovery options before --initialize-certificate."
+                    )
+                tls_changes = (
+                    not live
+                    or not stored
+                    or any(live.get("data", {}).get(key) != value for key, value in stored.items())
+                )
+                if tls_changes:
+                    self.out("Public TLS: reconcile the certificate with Secret Manager.")
             self._show_cost()
             running, scaled = self.planned(shown)
             self.out("")
@@ -1859,7 +2144,9 @@ class Deployment:
                     "are restored before the chart is installed. Changes after that time and "
                     "turns and tasks that ran then are not restored."
                 )
-            if infrastructure_changes or release_changes:
+            if options.qualification:
+                self.out(f"GKE qualification: grant {QUALIFICATION} cluster-admin access.")
+            if infrastructure_changes or release_changes or tls_changes or options.qualification:
                 stopped = self._confirm("Create or change these resources? [y/N] ")
                 if stopped is not None:
                     return stopped
@@ -1919,12 +2206,20 @@ class Deployment:
                 # The recorded commit follows the release before the hold is released, so
                 # no rollout is compared with the commit of the release before.
                 self._continuous_deployment(context, work)
-                self._qualification(context, work)
+                if not trusted:
+                    if options.qualification:
+                        # Recheck after provisioning, immediately before the binding.
+                        assert self.api is not None
+                        gke_tls_access.check_access(options.project, self.api, trusted=False)
+                    self._qualification(context, work)
             finally:
                 if holder is not None:
                     self._release_hold(context, holder, work)
 
             self._check_health(context, outputs["gateway_address"])
+            if options.dns_name and not options.staging_certificate:
+                self._persist_public_tls(context)
+                self._check_tls_writer(context)
             if options.backup:
                 self._continue_backups(outputs)
         address = outputs["gateway_address"]
@@ -1958,7 +2253,9 @@ class Deployment:
                     "from the Secret versitygw-root, because the bucket policy denies writes "
                     "below the version to every account without the admin role."
                 )
-        elif not (infrastructure_changes or release_changes):
+        elif not (
+            infrastructure_changes or release_changes or tls_changes or options.qualification
+        ):
             self.out(
                 "No changes: the infrastructure, the release and the prerequisites are as "
                 "configured."
@@ -2018,6 +2315,11 @@ class Deployment:
         """Stop a run whose OpenTofu plan would delete the backup plan."""
         for change in shown.get("resource_changes", []):
             actions = change.get("change", {}).get("actions") or []
+            if change.get("type") == "google_container_cluster" and "delete" in actions:
+                raise SetupError(
+                    "The plan would replace the cluster. Use remove to preserve "
+                    "its public certificate and choose how to retain backups first."
+                )
             if change.get("type") == "google_gke_backup_backup_plan" and "delete" in actions:
                 raise SetupError(
                     "This run would delete the deployment's backup plan, because --backup is "
@@ -2495,6 +2797,8 @@ class Deployment:
             # so the commit is recorded before the hold is released.
             self._record_commit(commit)
             self._check_workloads(None)
+            if (installed.get("deployment") or {}).get("certificateProject"):
+                self._check_tls_writer(None)
             self._record_outcome({"commit": commit, "outcome": "succeeded", "reason": ""})
         finally:
             self._release_hold(None, holder, work)
@@ -2653,8 +2957,10 @@ class Deployment:
         # the steps in the cluster; the inventory at the end names what such a cluster leaves.
         status = str(running[0].get("status", "RUNNING")) if running else ""
         if running and status in ("PROVISIONING", "STOPPING", "ERROR"):
-            self.out(f"The cluster {cluster} is {status}; the steps in the cluster are skipped.")
-            running = []
+            raise SetupError(
+                f"The cluster {cluster} is {status}. Cannot verify the TLS Secret "
+                "before removal. Recover cluster access first."
+            )
         context = ""
         if running:
             location = str(running[0].get("location", ""))
@@ -2709,7 +3015,8 @@ class Deployment:
             # release while it is uninstalled.
             holder = self._hold_release(context, work, "remove") if context else None
             try:
-                self._remove_from_cluster(context, cluster, plan, final)
+                with self._retain_before_removal(context):
+                    self._remove_from_cluster(context, cluster, plan, final)
             finally:
                 if holder is not None:
                     self._release_hold(context, holder, work)
@@ -3163,6 +3470,11 @@ def parse(argv: Iterable[str] | None = None) -> argparse.Namespace:
     )
     deploy.add_argument("--dns-name", default="", type=_dns_name, help="DNS name of the console")
     deploy.add_argument(
+        "--initialize-certificate",
+        action="store_true",
+        help="allow first public issuance after checking an empty Secret Manager secret",
+    )
+    deploy.add_argument(
         "--staging-certificate",
         action="store_true",
         help="request the certificate from the Let's Encrypt staging environment",
@@ -3241,6 +3553,12 @@ def parse(argv: Iterable[str] | None = None) -> argparse.Namespace:
     if arguments.command == "deploy":
         if bool(arguments.dns_zone) != bool(arguments.dns_name):
             parser.error("--dns-zone and --dns-name go together")
+        if arguments.initialize_certificate and (
+            arguments.staging_certificate or not arguments.dns_name
+        ):
+            parser.error("--initialize-certificate needs production DNS")
+        if arguments.qualification and arguments.dns_name and not arguments.staging_certificate:
+            parser.error("qualification cannot use a trusted public certificate")
         if arguments.staging_certificate and not arguments.dns_zone:
             parser.error("--staging-certificate applies only with --dns-zone")
         if not arguments.backup and (
@@ -3276,6 +3594,7 @@ def main(
             dns_zone=arguments.dns_zone,
             dns_name=arguments.dns_name,
             staging_certificate=arguments.staging_certificate,
+            initialize_certificate=arguments.initialize_certificate,
             state_prefix=arguments.state_prefix,
             backup=arguments.backup,
             backup_schedule=arguments.backup_schedule,

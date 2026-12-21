@@ -38,6 +38,7 @@ COPY reference-platform/cluster/prerequisites.sh reference-platform/cluster/inst
 COPY reference-platform/infrastructure/gke/*.tf reference-platform/infrastructure/gke/
 COPY reference-platform/tools/gke_deployment.py reference-platform/tools/gke_project.py \
      reference-platform/tools/gke_backup.py reference-platform/tools/platform_backup.py \
+     reference-platform/tools/gke_tls_access.py reference-platform/tools/gke_tls_material.py reference-platform/tools/gke_tls_store.py \
      reference-platform/tools/publish_images.py reference-platform/tools/
 
 # Helm keeps its cache and configuration below the home directory, which the Job mounts
