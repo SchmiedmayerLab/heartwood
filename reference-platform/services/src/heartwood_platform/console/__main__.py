@@ -43,6 +43,13 @@ class KeycloakSettings(_Settings):
     command_line_client: str
 
 
+class IdentityProviderSettings(_Settings):
+    """The fresh sign-in through an identity provider."""
+
+    # The max_age of a fresh sign-in, the control service's recent sign-in bound.
+    fresh_max_age: int = Field(ge=1, le=86_400)
+
+
 class ControlSettings(_Settings):
     """Where the console forwards its API."""
 
@@ -63,6 +70,9 @@ class Settings(_Settings):
     # The built console page: console.html, its assets and its icon.
     static_directory: Path
     maximum_sessions: int = Field(default=1000, ge=1, le=100_000)
+    # With an identity provider, the max_age of a fresh sign-in, within which the provider
+    # must report a password entry.
+    identity_provider: IdentityProviderSettings | None = None
 
     @model_validator(mode="after")
     def _validate(self) -> Self:
@@ -115,6 +125,9 @@ def build(settings: Settings) -> ASGIApp:
         origin=settings.origin,
         control_audience=settings.control.audience,
         maximum=settings.maximum_sessions,
+        brokered_max_age=settings.identity_provider.fresh_max_age
+        if settings.identity_provider is not None
+        else None,
     )
     control = httpx.Client(
         base_url=settings.control.url, verify=verify, timeout=60.0, follow_redirects=False

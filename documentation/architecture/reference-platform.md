@@ -207,6 +207,7 @@ The control service changes projects, members, roles, allocations and sessions t
 - A project token of a session's gateway names the researcher and the project of its client and makes no direct change.
 
 A project member is a researcher or an owner, and the operator grants the administrator role by subject in the chart values.
+When Keycloak delegates sign-in to an institution's identity provider, the provider's claims also grant it at each sign-in, through a realm role that the console token names and the registry records.
 Administrators create projects and set allocations, owners and administrators invite and remove members and set project roles, and members launch, stop and delete their own sessions, administrators any session.
 In the managed mode, the default, the chart values seed the registry once and operations and invitations change it afterwards; in the values mode the chart values replace it at every start and only session operations are offered.
 
@@ -217,7 +218,7 @@ Keycloak imports the chart's `keycloak.verifyEmail` setting into the realm at fi
 The control service checks the verified email claim in the token independently of the realm setting.
 Owners and administrators list and revoke open invitations.
 An issuer who still has owner or administrator access can rotate the code of an open invitation in place.
-A person signs in at the console client and redeems the code with a token whose verified email matches the named address.
+A person signs in at the console client and redeems the code with a token whose verified email matches the named address; with an institution's identity provider, the verified address is the one that the provider released at the sign-in.
 The token's subject becomes a member in the same registry transaction.
 Invitations expire, and failed redemptions are limited per subject.
 
@@ -327,6 +328,8 @@ Heartwood reads budgets with `get_budgets` and links them to its approval record
 | Operation journal | Hash-chained entries in the control service's database, written in the transaction that decides an operation and verified at each start | A changed or removed entry before the newest is detected with the functions that the session audit log uses; the journal is not signed, so a party that can write the database can rewrite it or remove its newest entries |
 | Member invitations | Single-use codes shown once to the issuer, stored as digests and redeemable with a console token whose verified email matches the named address | The console token supplies the verified address without a Keycloak user lookup, so the control service keeps only `manage-clients`; the code stays out of session responses and the journal |
 | Platform requests | Changes that another person decides, proposed against the registry state they depend on and recorded by the control service until submission | The token limits the kinds available, and the stored proposal lets the control service refuse a submission if the state it depends on has changed |
+| Institutional sign-in | Keycloak delegates every sign-in to one OpenID Connect provider (identity brokering), with a browser flow that has no password form, no local researcher accounts, every required action disabled and the provider's `auth_time` as the sign-in time | Keycloak stays the issuer, so the console, the gateways, the services and token exchange stay unchanged, and accounts, passwords and second factors stay with the institution |
+| Administrators by provider claims | Keycloak mappers set the realm role `heartwood-administrator` from the provider's claims at each sign-in, and the control service records it from each console token, with the token's issue time and for at most the realm's session maximum, next to the administrators of the values | Named people hold the role from their first sign-in without a Keycloak subject known in advance, a group grants and removes it, and every decision still reads one registry and writes one journal |
 | Membership checks | The data and job services ask the control service on each call, the catalog tools through the launch context | A removed member is refused at once, without waiting for the expiry of tokens that Keycloak issued earlier |
 | Object store | versitygw in the cluster on kind and on GKE | One chart path and no cloud storage API or cloud identity in platform services |
 | Large datasets | Read-only Mountpoint volumes of granted, sealed versions; copy at launch for small data | Large data is not copied per session, the reader credential stays outside the worker pod, and a session reads one immutable version |

@@ -17,6 +17,7 @@ from cryptography.hazmat.primitives import serialization
 from fakes import AUDIENCE, ISSUER, OPERATOR, SigningKey, TokenReviews
 from heartwood_platform.common.tokens import (
     AuthenticationError,
+    BrokeredSignIn,
     ConsoleUser,
     Researcher,
     ResearcherTokens,
@@ -77,6 +78,94 @@ def test_a_console_token_carries_its_email_claim_and_whether_it_is_verified(
     console = ResearcherTokens(ISSUER, AUDIENCE, key.key_set, console_client="heartwood-console")
     caller = console.verify_caller(key.token(azp="heartwood-console", **claims))
     assert caller == ConsoleUser("researcher-1", email=email, email_verified=verified)
+
+
+_BROKERED = BrokeredSignIn(
+    administrator_role="heartwood-administrator", email_claim="provider_email"
+)
+
+
+@pytest.mark.parametrize(
+    ("claims", "email", "verified"),
+    [
+        ({"provider_email": "a@example.invalid"}, "a@example.invalid", True),
+        # Keycloak's own claims name an address that a person may have entered.
+        ({"email": "a@example.invalid", "email_verified": True}, None, False),
+        (
+            {"provider_email": "a@example.invalid", "email_verified": False},
+            "a@example.invalid",
+            True,
+        ),
+        ({"provider_email": ""}, None, False),
+        ({"provider_email": ["a@example.invalid"]}, None, False),
+    ],
+)
+def test_a_brokered_console_token_takes_its_email_from_the_provider_claim(
+    key: SigningKey, claims: dict[str, object], email: str | None, verified: bool
+) -> None:
+    console = ResearcherTokens(
+        ISSUER, AUDIENCE, key.key_set, console_client="heartwood-console", brokered=_BROKERED
+    )
+    caller = console.verify_caller(key.token(azp="heartwood-console", **claims))
+    assert caller == ConsoleUser("researcher-1", email=email, email_verified=verified)
+
+
+@pytest.mark.parametrize(
+    ("realm_access", "holds"),
+    [
+        ({"roles": ["default-roles-heartwood", "heartwood-administrator"]}, True),
+        ({"roles": ["default-roles-heartwood"]}, False),
+        ({"roles": "heartwood-administrator"}, False),
+        (["heartwood-administrator"], False),
+        (None, False),
+    ],
+)
+def test_a_brokered_console_token_names_the_administrators_realm_role(
+    key: SigningKey, realm_access: object, holds: bool
+) -> None:
+    console = ResearcherTokens(
+        ISSUER, AUDIENCE, key.key_set, console_client="heartwood-console", brokered=_BROKERED
+    )
+    token = key.token(azp="heartwood-console", realm_access=realm_access)
+    caller = console.verify_caller(token)
+    assert isinstance(caller, ConsoleUser)
+    assert caller.administrator_role is holds
+
+
+@pytest.mark.parametrize(
+    ("iat", "issued_at"), [(1_700_000_000, 1_700_000_000), (1.7e9, 1_700_000_000)]
+)
+def test_a_brokered_console_token_names_its_issue_time(
+    key: SigningKey, iat: object, issued_at: int
+) -> None:
+    console = ResearcherTokens(
+        ISSUER, AUDIENCE, key.key_set, console_client="heartwood-console", brokered=_BROKERED
+    )
+    caller = console.verify_caller(key.token(azp="heartwood-console", iat=iat))
+    assert isinstance(caller, ConsoleUser)
+    assert caller.issued_at == issued_at
+
+
+def test_a_brokered_console_token_without_a_numeric_issue_time_counts_as_oldest(
+    key: SigningKey,
+) -> None:
+    console = ResearcherTokens(
+        ISSUER, AUDIENCE, key.key_set, console_client="heartwood-console", brokered=_BROKERED
+    )
+    with pytest.raises(AuthenticationError):
+        console.verify_caller(key.token(azp="heartwood-console", iat=None))
+    # A string that the decoding accepts records nothing over a recorded token.
+    caller = console.verify_caller(key.token(azp="heartwood-console", iat="1700000000"))
+    assert isinstance(caller, ConsoleUser)
+    assert caller.issued_at == 0
+
+
+def test_a_realm_role_grants_nothing_without_an_identity_provider(key: SigningKey) -> None:
+    console = ResearcherTokens(ISSUER, AUDIENCE, key.key_set, console_client="heartwood-console")
+    token = key.token(azp="heartwood-console", realm_access={"roles": ["heartwood-administrator"]})
+    caller = console.verify_caller(token)
+    assert isinstance(caller, ConsoleUser)
+    assert caller.administrator_role is False
 
 
 @pytest.mark.parametrize(

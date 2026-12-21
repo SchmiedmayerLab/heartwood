@@ -95,13 +95,18 @@ class Sessions:
         origin: str,
         control_audience: str,
         maximum: int = 1000,
+        brokered_max_age: int | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         """Keep at most ``maximum`` sessions of the console at ``origin``.
 
         A new session beyond the bound ends the least recently used one.
+        ``brokered_max_age`` is set when Keycloak delegates sign-in to an identity
+        provider: the max_age of a fresh sign-in, which Keycloak forwards to the provider
+        with prompt=login, refusing an answer whose auth_time is older.
         """
         self._keycloak = keycloak
+        self._brokered_max_age = brokered_max_age
         self._redirect_uri = f"{origin}{CALLBACK_PATH}"
         self._control_audience = control_audience
         self._maximum = maximum
@@ -115,7 +120,8 @@ class Sessions:
     def begin(self, *, fresh: bool, replacing: str = "") -> tuple[str, str]:
         """Start a sign-in; return the authorization URL and the sealed transaction.
 
-        A ``fresh`` sign-in asks Keycloak for the password even within a live session.
+        A ``fresh`` sign-in asks Keycloak for the password even within a live session, and
+        through Keycloak an identity provider that it delegates sign-in to.
         ``replacing`` is the cookie value of the browser's session, if any, which the new
         session replaces. It is taken here, because the start is a navigation from the
         console that carries the ``SameSite=Strict`` cookie; the callback, a navigation
@@ -138,8 +144,11 @@ class Sessions:
             "code_challenge": challenge.rstrip(b"=").decode(),
             "code_challenge_method": "S256",
         }
-        if fresh:
+        if fresh and self._brokered_max_age is None:
             parameters["max_age"] = "0"
+        elif fresh:
+            parameters["max_age"] = str(self._brokered_max_age)
+            parameters["prompt"] = "login"
         return self._keycloak.authorization_url(parameters), sealed.decode()
 
     def complete(self, query: Mapping[str, str], transaction: str) -> tuple[str, Session]:

@@ -56,6 +56,7 @@ def test_the_other_stages_run_the_tests_of_the_workflow() -> None:
     gateways = _arguments("gateways")
     assert [arguments[0] for arguments in gateways] == environment["GATEWAYS_TESTS"].split()
     assert gateways[-1][1:] == ["--deselect", batch.removeprefix("../")]
+    assert _arguments("identity-provider") == [["../tests/cluster/test_identity_provider.py"]]
     observed = _WORKFLOW.read_text(encoding="utf-8")
     (worker,) = _arguments("worker")
     assert all(test in observed for test in worker)
