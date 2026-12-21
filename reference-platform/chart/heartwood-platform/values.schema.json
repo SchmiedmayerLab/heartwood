@@ -1127,6 +1127,7 @@
         "spendWriteSeconds",
         "settleWaitSeconds",
         "requestTimeoutSeconds",
+        "connectTimeoutSeconds",
         "syntheticModel",
         "localModel"
       ],
@@ -1248,6 +1249,11 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 86400
+        },
+        "connectTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600
         },
         "syntheticModel": {
           "type": "object",

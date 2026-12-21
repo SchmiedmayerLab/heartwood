@@ -26,7 +26,7 @@ It is kept apart from the Heartwood application packages under `packages/`.
 | `services/` | Python project `heartwood-reference-platform` with its own `pyproject.toml` and `uv.lock`; package `heartwood_platform` in `src/`, service and chart template tests in `tests/`, and the `Dockerfile` of the platform services image |
 | `tests/cluster/` | Tests that run against a cluster with the chart installed |
 | `tests/gateway/` | Tests that run a Heartwood gateway against the platform services in one process, in the application workspace |
-| `tools/` | `check_cloud_boundary.py`, the cloud boundary check, `render_openshell.py` with its values file, `prepare_funnel.py`, which prepares the Funnel build, `publish_images.py`, which publishes the platform images and pins them in chart values, `gke_project.py`, which prepares a Google Cloud project for the GKE configuration and reports its cost, and `gke_deployment.py`, which deploys the platform on GKE and removes it |
+| `tools/` | `check_cloud_boundary.py`, the cloud boundary check, `render_openshell.py` with its values file, `prepare_funnel.py`, which prepares the Funnel build, `publish_images.py`, which publishes the platform images and pins them in chart values, `gke_project.py`, which prepares a Google Cloud project for the GKE configuration and reports its cost, `gke_deployment.py`, which deploys the platform on GKE, backs it up, restores it into a new cluster and removes it, with `gke_backup.py` for the calls of Backup for GKE, and `platform_backup.py`, which defines what a restore brings back and how the platform's writers stop |
 
 ## Separation Rules
 
@@ -406,6 +406,8 @@ A decision is first checked for who may decide.
 A refused operation answers HTTP 403 with the reason, an operation on a researcher, project or session that does not exist HTTP 404, a `project.create` of an existing project HTTP 409, and an invalid operation HTTP 422.
 An operation that is carried out answers the confirmed `proposal_sha256` and the `sequence` and `outcome` of its newest journal entry; `session.launch` adds the `session` and its `origin`, and `member.remove` adds `revoked`.
 When the revocation fails, `revoked` is `false` and the outcome `failed`; the next start completes it, and so does a repeated `member.remove` of the former member by an owner or an administrator.
+A start fails while the gateway or the namespace of a session marked for revocation cannot be removed.
+Once both are gone, a start goes on when the session cannot be settled or cleaned up, as while the proxy or Keycloak is still starting, and the session stays marked with its reservation.
 `POST /v1/operations/proposals` returns the typed `operation`, its `effects`, a `proposal_sha256` and a `valid_until` time. Session offers in the project and administration documents also carry the digest.
 It applies the same authorization, recent sign-in and registry checks as the operation, and retains the review for confirmation. Control checks the caller, interface, operation, effects and reviewed state before consuming the digest in the transaction that records the decision. An expired, changed or already used review requires a new proposal.
 
@@ -711,6 +713,7 @@ A Heartwood gateway reaches its MCP endpoint as the planning service of its `[pl
 | `POST /v1/projects/{project}/membership` | Platform service | `{"member": true}` or `{"member": false}` for the subject that the JSON body names, `{"subject": ...}`, for the data service |
 | `POST /v1/projects/{project}/launch-context` | Platform service | The launch context identifier of the session of the researcher whose subject the JSON body names, `{"subject": ...}`, for the data service and the job service; HTTP 403 for a non-member and 404 without a session |
 | `POST /v1/projects/{project}/job-quotes` | Job service | Price of a runtime profile and run time limit in seconds |
+| `GET /v1/projects/{project}/job-reservations` | Job service | The operations of the project whose reservations are held |
 | `PUT /v1/projects/{project}/job-reservations/{operation}` | Job service | Hold the full price of the limit or refuse admission |
 | `POST /v1/projects/{project}/job-reservations/{operation}/settlement` | Job service | Charge observed seconds and release the hold. Zero seconds releases an unused reservation. |
 | `/mcp`, MCP over streamable HTTP | Heartwood gateway | The read-only tools `get_budgets` and `estimate_workload`, and the [request tools](#request-tools) |
@@ -858,7 +861,7 @@ A volume plan names a researcher whose membership the control service checked un
 A URL is a presigned S3 request of the data service's versitygw account `heartwood-data`, signed for one object and the method `GET`.
 It stays valid for 300 seconds, which covers starting the copy pod, plus one second for each MiB of the object, up to one hour.
 The account reads the objects of every project bucket through the bucket policies of [Bucket Policies](#bucket-policies) and can neither write nor list.
-Its key lives in the Secret `versitygw-data`; the root account of versitygw in `versitygw-root` is used only by versitygw and the hook Jobs that create the buckets and accounts, write the objects and set the bucket policies.
+Its key lives in the Secret `versitygw-data`; the root account of versitygw in `versitygw-root` is used by versitygw, by the hook Jobs that create the buckets and accounts, write the objects and set the bucket policies, and by an operator who publishes a mounted dataset version again after a restore, as [Restore Into a New Cluster](#restore-into-a-new-cluster) describes.
 
 The catalog tools follow Heartwood's operation binding for research MCP servers.
 Each takes `project_id` and `operation_id`, requires an exchanged token for `heartwood-data` of a project member, refuses a `project_id` other than the token's project, and returns a `heartwood.platform-operation-observation.v1` that names the launch context of the researcher's session, which the service reads from the control service.
@@ -885,6 +888,8 @@ At each launch the control service fills the session's project data volume with 
    It downloads each object over HTTPS, verifies its size and checksum, and writes it to `<dataset>/<file>`, readable by every user.
 4. It deletes the Job and the Secret when the Job ends; a Job that a restart of the control service left behind is deleted with its Secret ten minutes after it ended.
    A failed Job is run again with a new plan and new URLs, up to three times, and then the launch fails.
+   A copy fails when the object store does not hold an object of the catalog, so no volume is completed without it: the launch of a session that needs a new copy is refused, and a session that holds a complete volume of the same content launches without a copy.
+   The Job `heartwood-data-bootstrap` writes every catalog object again at each installation and upgrade of the chart, after which the refused launch completes.
 5. After a successful copy it adds the labels with which the OpenShell driver attaches the claim to the sandboxes of the workspace `research`, and deletes the session's claims of earlier content.
 
 A launch with an unchanged catalog reuses the filled claim.
@@ -915,7 +920,7 @@ Its inputs are project objects by DRS identifier `<dataset>.<file>`, read below 
 An identifier `<dataset>.<file>` names the object `datasets/<dataset>/<file>` of the project's bucket, where the data service stores the catalog's objects.
 The service holds one object store account for each project and gives the executor only presigned URLs for single objects.
 It checks that each input exists before it submits the task.
-An input URL expires 300 seconds after the start deadline, and an output URL 300 seconds after the start deadline plus the task's run time limit.
+An input URL expires 360 seconds after the start deadline, and an output URL 360 seconds after the start deadline plus the task's run time limit, which covers the service's wait for the executor's report of an unscheduled task and its next refresh.
 Task tags may not start with an underscore, which Funnel reads as instructions, or with `heartwood`; the service tags each task with `heartwood-operation` and its operation identifier.
 
 An operation belongs to the researcher who sent it: another member of the project can neither observe nor cancel it.
@@ -942,18 +947,27 @@ A proposal whose description or data scope is longer than 8192 characters is ref
 | `UNKNOWN` | unknown |
 
 A reported state never moves back to an earlier one.
-The service cancels a task that does not start within the start deadline or runs longer than its run time limit and reports it as failed with the reason.
-A failure carries a fixed explanation: an exit code, a task that ran out of memory, a task killed with exit code 137 without an out-of-memory report, as when its pod is deleted or evicted, an input that could not be downloaded, an output that was not written, an image that could not be pulled, or a lost worker.
+A task starts when its Funnel worker runs, and `jobs.startDeadlineSeconds`, 600 by default, bounds the wait for it, including the time to add a node to an autoscaled pool.
+The worker pod requests no GPU, so on a new GPU node it starts once the node is ready; the executor, which requests the GPU, then waits for the node's GPU driver and device plugin, and that wait counts against the task's run time limit.
+The Funnel server fails a task whose worker pod no node has taken for that long, measured from the pod's condition `PodScheduled=False`, with its `Kubernetes.Timeout` and the system log `worker pod scheduling timed out`, and the service reports that the task's worker could not be scheduled on any node before the start deadline, which also covers other causes of an unschedulable worker pod, such as a node selector that matches no pool, an untolerated taint or a workspace claim that cannot be bound.
+The Funnel server checks only the worker's pod; the worker reports the task as running once it dispatches the executor, so an executor that never gets a GPU keeps the task running until the service cancels it at the run time limit, with that limit as the reason.
+The service waits 60 seconds beyond the deadline for that report, four reconcile periods of the Funnel server, which reconciles every 15 seconds, and then cancels a task that has not started for another reason, reporting that it did not start within the deadline plus those 60 seconds.
+It also cancels a task that runs longer than its run time limit, and reports each cancelled task as failed with the reason.
+The cluster autoscaler's events, such as `NotTriggerScaleUp` or `FailedScaleUp`, do not reach the report, because neither the job service nor the Funnel server may read events.
+A failure carries a fixed explanation: an exit code, a task that ran out of memory, a task killed with exit code 137 without an out-of-memory report, as when its pod is deleted or evicted, an input that could not be downloaded, an output that was not written, an image that could not be pulled, a task whose worker could not be scheduled, or a lost worker.
 System logs and task output are not passed on, because system logs contain presigned URLs.
 
 The service reserves a project's compute budget through the `JobBudgets` interface, for the task's hard limits at submission, and settles the reservation by its holder, `job/<project>/<operation>`, with the task's run time when the task ends.
 The job service authenticates with its service account and reserves the full compute price of the task's run time limit before it submits the task to the executor.
 Settlement sums the durations of individual TES attempts, excluding gaps between retries, and rounds the total up once to whole seconds.
 The service saves attempt timestamps on each observation. A running observation supplies a missing start, and a later executor timestamp supersedes it.
-A queued cancellation without a start incurs zero. If the task disappears, the service uses the time it observed the loss to close the last open attempt.
+A queued cancellation without a start incurs zero. If the task disappears, the service uses the time it observed the loss to close the last open attempt, and no later time than the task's start plus its run time limit.
 The ledger charges those seconds at the unit price and seconds per pricing unit saved at admission, rounds the charge up to six decimal places, and releases the unused reservation.
 The ledger records its denomination, including whether it is a currency or allocation unit. Restarting it requires a price sheet in that same denomination.
 Repeated requests for the same operation preserve its original reservation or settlement.
+The job service settles an identifier in the ledger before it reports it as never received.
+At each reconciliation it reads the project's held reservations and settles those of operations that it has no record of, at no run time, and those of operations that it recorded as settled, with their recorded run time.
+The ledger and the job records differ in this way only when they come from different times, as after a restore from a [scheduled backup](infrastructure/gke/README.md#scheduled-backups).
 
 An incompatible jobs database or a ledger without a recorded denomination stops startup.
 To retain access to existing work, use the compatible service version to finish active jobs and settle outstanding reservations.
@@ -1111,6 +1125,70 @@ The control service logs which operator account rotated which project.
 
 Attempt keys are generated for each worker attempt, so a new attempt never reuses the key of an earlier one.
 
+### Suspension
+
+Every node of the cluster can be removed while the cluster, its persistent volumes and its Kubernetes objects stay, for example to stop the cost of compute between uses.
+On GKE, [`gke_deployment.py suspend` and `resume`](infrastructure/gke/README.md#suspend-and-resume) remove the nodes and add them again, and the [spend limit](infrastructure/gke/README.md#spend-limit) removes them when the project's budget is reached.
+When nodes return, the platform's services start on their volumes, and the control service applies the Service and route of every running gateway again.
+
+What the volumes hold stays:
+
+| Store | Content |
+|---|---|
+| Control service database | Projects, members, administrators, allocations, reservations and the spent budgets they make up, invitations, requests, session model keys and the operation journal |
+| Data and job service databases | Catalog operations, and job records with their settlement |
+| PostgreSQL | The Keycloak realm with its users, clients and signing keys, and the LiteLLM virtual keys with their spend |
+| Object store | The project buckets with their datasets, results and object metadata |
+| Session home volumes | Each session's journal, audit log, OpenHands state and research files |
+
+What runs and what the nodes hold themselves is lost:
+
+- an agent turn in progress, and the workspace of the session's worker, which lives in the worker's container;
+- a batch or GPU task in progress;
+- memory volumes, such as the sign-ins of the gateways, which the researcher repeats;
+- the weights of the [local model](#local-model), which `llama-server` downloads again at its start.
+
+A gateway pod has no controller, so a gateway whose node is removed is gone and its session reads as `stopped`, and a gateway on a node that returns, as the nodes of the kind cluster do, starts again on it.
+At its next start the gateway revokes the worker that the removal ended, and the conversation whose turn was running shows the session as failed, the approved actions of the turn with an unknown outcome, and the notice that a new worker cannot take over; it never sends such an action again.
+The researcher continues in a new conversation of the same session, which starts a new worker, or stops or deletes the session.
+A task whose pods were lost ends as `failed` once its Funnel server runs again and observes the loss, or at the latest at its run time limit, and the job service settles its reservation for the run time that Funnel recorded.
+`tests/cluster/test_suspend_resume.py` checks this behavior; on kind it deletes the pods that ran before the nodes returned, so the gateway is gone as on GKE, and on GKE it removes and adds the nodes with the deployment tool's commands, as [Cluster Tests on GKE](#cluster-tests-on-gke) describes.
+
+### Restore Into a New Cluster
+
+A suspension keeps the cluster and its volumes.
+When the cluster itself is gone, the state above returns only from a backup that lies outside the cluster.
+The chart and the services hold no backup of their own: the backup service of the cluster's platform takes it, and on GKE the deployment tool uses Backup for GKE, as [Backup and Restore](infrastructure/gke/README.md#backup-and-restore) describes.
+
+A restore brings back the volume claims of `heartwood-platform` and `heartwood-sessions` with their volumes, the Secrets of `heartwood-platform` except Helm's release records and the public certificate, and the ConfigMap `keycloak-realm`, into a cluster that has the [cluster prerequisites](#cluster-prerequisites) and no release.
+`tools/platform_backup.py` holds this selection and the order in which the platform's writers stop for a backup that is exact across the stores; it contains no cloud-specific code.
+The chart is installed afterwards.
+It finds every restored Secret and keeps its value, so the generated credentials match the restored databases, and the stateful sets take the restored claims by name.
+The chart refuses the installation when its issuer differs from the one that the Secret `heartwood-researcher-ids` records, because the researcher identifiers follow from the issuer, and when its realm file differs from the restored one in the settings that Keycloak imported.
+PostgreSQL starts on the restored data directory, so its image must be the one that the Secret `postgresql` records; a deployment tool compares it before the installation.
+The data catalog is part of the chart values, and the Job `heartwood-data-bootstrap` writes every catalog object into the project buckets at each installation and upgrade, so a restored object store that lacks one receives it.
+The chart does not write the versions of [mounted datasets](#permitted-data).
+A session mounts a version as the store holds it, also a session that is launched after the restore and before the version is published again.
+The installation's policy writer seals each mounted version against writes and deletions before it can be published again, so only the store's root account, from the Secret `versitygw-root`, or an account with the admin role writes below a sealed version, because versitygw at the pinned version evaluates no bucket policy for either; the chart creates its other accounts with the user role.
+After a restore, publish and verify a version again with that account when the backup may not hold all of it; on GKE, `deploy --restore` names the projects that mount a version.
+
+The control service then loads the registry and the ledger from its database, applies the projects of the values as at an upgrade, and finds no gateway to keep.
+Every session reads as `stopped`.
+A launch creates the session's namespace again and finds its home volume; the session's new OpenShell gateway has no provider, so the control service replaces the worker key and carries the spending of the earlier key, as [Model Route](#model-route) describes.
+The gateway then revokes the worker of a turn that ran at the backup, as after a suspension.
+The job service finds no task of a job that ran at the backup in the new executor, ends the job as `failed` and settles its reservation for the time until it observed the loss, at most the run time limit.
+
+### Restore Stage
+
+`tests/cluster/test_restore.py` checks this behavior in two phases.
+The seed phase, `--restore-phase seed`, starts a turn with a running approved command and model spending, a running batch job and a session that it stops, and writes the state of every store and of the stopped session's home volume to the file of `--restore-record`.
+The verify phase, `--restore-phase verify`, runs against the new cluster and checks the stores, the claims, the home volume, sign-in, the launch of both sessions, the worker key that carries the earlier spending, the interrupted turn whose approved action is not sent again, and the failed job with its settled reservation.
+
+On kind no backup service exists, so the restore stage of the [Kubernetes Qualification workflow](../.github/workflows/kubernetes-qualification.yml) copies the state with `tests/cluster/volume_copy.py` between the phases.
+The tool is test harness only and no backup of the platform.
+`save` stops the writers and writes the selected objects and the files of each selected claim to a directory, which then holds the platform's Secrets and data in the clear; `restore` puts them into a new cluster before the chart is installed, and compares the digest of every file.
+The workflow deletes the cluster with `kind delete cluster`, which keeps the cluster's registry, and `create-cluster.sh` uses that registry again.
+
 ### Model Route
 
 Workers reach models only through LiteLLM, which the chart installs with `images.litellm`, the platform proxy image pinned by digest.
@@ -1192,8 +1270,21 @@ A database that stalls for more than 30 seconds after a response can turn a comp
 At its start LiteLLM charges every request that a stopped proxy left open the same way.
 This relies on the single LiteLLM replica that the chart runs and replaces only after it stopped; two overlapping proxies would charge each other's running requests their worst case, which over-charges and never charges twice.
 `inference.requestTimeoutSeconds`, 600 by default, bounds each worker request from its admission to the last byte of its response; LiteLLM ends a request that reaches it, and also uses the value as the timeout of its model calls.
+`inference.connectTimeoutSeconds`, 10 by default, bounds how long one attempt of LiteLLM may take to obtain a connection, apart from the request timeout; the chart refuses a value that is not below `inference.requestTimeoutSeconds`.
+It covers the name resolution, which the image's C library gives 5 seconds per query, every address of the host, the TLS handshake, and the wait for a free connection of LiteLLM's pool of 500 connections per host and 1000 in all; a call that waits longer than the bound for a free connection fails as a failed request.
+An attempt that reaches it fails as a refused connection does, with the same LiteLLM error and HTTP status, which is 500 for the `openai` provider and can be another 5xx status for others, such as 503 for some Bedrock calls; LiteLLM's router makes up to three attempts by default, with a short wait between them, so a request to a model backend whose network drops connection attempts fails after about three times the bound instead of three times the request timeout.
+An established connection keeps the request timeout for the answer.
+The platform's LiteLLM image applies the bound in LiteLLM's aiohttp transport, so it bounds every call through that transport, not only those to model backends.
+The image build fails unless every chat completions rule of LiteLLM's Rust bridge catalog is Python only, so chat completions stay on LiteLLM's Python path, which carries the bound.
+The transport carries the model calls of the LiteLLM providers `openai`, `hosted_vllm`, `anthropic`, `bedrock`, `gemini` and `vertex_ai`; of `vertex_ai`, only the models that LiteLLM serves over HTTP, the Gemini and partner models, while legacy models such as `chat-bison` use Google's SDK over gRPC.
+The proxy at its start resolves each model's provider and Vertex AI route as LiteLLM does and refuses a model outside these, such as one of `aiohttp_openai`, which opens its own connections; this check is the authoritative one.
+The chart refuses a model whose provider, the prefix of its `model` parameter or its `custom_llm_provider`, is not one of these providers, and cannot tell the Vertex AI routes apart.
+The exchange of credentials, by google-auth for `vertex_ai` and by botocore for `bedrock` with a role or web identity, uses the timeouts of those libraries, such as google-auth's 120 seconds.
+The proxy also refuses to start without the value or with another transport.
 The control service waits up to `inference.settleWaitSeconds` for the outcomes. If one is still unresolved, the session remains closed to new launches, the reservation stays held, and a repeated deletion settles it once the outcome is recorded.
 The recorded amount can exceed the key's budget by up to one request.
+A worker key that the proxy does not have cannot be measured, as when the proxy's database was restored from an earlier backup than the control service's.
+The control service fences such a key, so it cannot be created later, and records its whole budget as estimated spending; a launch then gives the session a key with nothing left to spend, and a deletion settles the reservation.
 The settled reservation records the estimated part of the amount, and `get_budgets` states it with the project's spent amount.
 
 A platform operator rotates the worker key of a session with `POST /v1/researchers/{researcher}/projects/{project}/model-key`, accepted only from `control.operatorCallers`.
@@ -1423,12 +1514,12 @@ bash reference-platform/cluster/install-chart.sh heartwood --set "images.platfor
   --ignore ../tests/cluster/test_end_to_end.py --ignore ../tests/cluster/test_hosted_gateways.py \
   --ignore ../tests/cluster/test_gateway_lifetimes.py --ignore ../tests/cluster/test_console_sign_in.py \
   --ignore ../tests/cluster/test_console_sessions.py --ignore ../tests/cluster/test_platform_commands.py \
-  --ignore ../tests/cluster/test_console_requests.py)
+  --ignore ../tests/cluster/test_console_requests.py --ignore ../tests/cluster/test_suspend_resume.py)
 bash reference-platform/cluster/delete-cluster.sh heartwood
 ```
 
 The block runs the modules of the workflow's platform stage.
-The modules that it leaves out, as the workflow's hosted, end-to-end and gateways stages run them, use Heartwood gateways that serve researchers, which require an OpenShell gateway with the recorded patches, so they run with the images of [Worker Qualification](#worker-qualification).
+The modules that it leaves out, as the workflow's hosted, end-to-end, gateways and suspend stages run them, use Heartwood gateways that serve researchers, which require an OpenShell gateway with the recorded patches, so they run with the images of [Worker Qualification](#worker-qualification).
 `test_hosted_worker.py` and `test_end_to_end.py` also need the worker image in `control.worker.image` and its interpreter in `control.modelRoute.binaries`.
 
 `create-cluster.sh` installs Calico from a pinned manifest whose SHA-256 digest it verifies, and the cluster prerequisites with `install-prerequisites.sh`.
@@ -1490,6 +1581,15 @@ The tests check the batch job's result in the project's bucket and that the prop
 The second researcher is refused the first researcher's sessions, the dataset of project other and the first researcher's jobs, and the tokens of a demo session reach neither the dataset nor the jobs of project other.
 The session's audit export verifies with the application's verifier and names the researcher by the keyed actor, never by subject or user name, and deleting the session settles its inference reservation.
 A console sign-out ends the researcher's gateway sign-ins within the gateways' check interval.
+`test_suspend_resume.py` runs in the workflow's suspend stage on a cluster of its own, because it removes every node.
+The second researcher's session in project demo runs an agent turn whose approved command is still running, and a batch job of the session runs in its executor.
+The test records the state of every store with `tests/cluster/state.py`, stops every node container of the kind cluster and starts them again, and deletes the pods that ran before in the platform, session and job namespaces, so these start anew as on new nodes.
+It waits until none of these earlier pods that was bound to a node is left, a new pod replaces each earlier running pod of the platform's and the jobs' workloads, and every pod of the platform's workloads reports that it is ready again; a pod that is being deleted does not count as ready.
+It then checks that the stores hold the same rows apart from the job's final state, its settled reservation and its budget's revision, the journal entries of the platform's own stops and the claims of the interrupted worker attempt and of the ended task, and that the console sign-in works.
+The session reads as stopped, and once it is launched again, the worker that the removal ended is revoked.
+It keeps its journal and home volume, shows the interrupted turn with an unknown outcome of the approved action, refuses a second approval of that action without dispatching it, continues in a new conversation with a new worker, and stops; the job ends as failed with its reservation settled.
+A stopped kind node keeps its file system with the local volumes, as a Persistent Disk keeps a volume on GKE.
+Unlike on GKE, the control plane stops with the node, the same node returns, the pods of the other namespaces, such as the data plane and the cluster's DNS, start again in place, and the node's own storage keeps its content apart from memory volumes, so the test cannot show the loss of node-local data that GKE removes with the node.
 
 ### Cluster Prerequisites
 
@@ -1677,10 +1777,21 @@ uv run python ../tests/cluster/run_stage.py platform --cluster-context "${contex
   --staging-image "${worker}" --output ../../test-results/gke/platform
 ```
 
-The stages `platform`, `hosted`, `end-to-end` and `gateways` run the test files of the workflow's stages.
+The stages `platform`, `hosted`, `end-to-end`, `gateways` and `suspend` run the test files of the workflow's stages.
+`restore-seed` and `restore-verify` run the two phases of the workflow's restore stage, as [Restore on GKE](#restore-on-gke) describes.
 `identity-provider` runs the sign-in through a synthetic identity provider, as [Identity Provider Stage](#identity-provider-stage) describes.
 `worker` runs the two hosted worker tests that the workflow's worker stage runs to observe published images; the rest of that stage, [Worker Qualification](#worker-qualification), needs a kind cluster.
 Give each stage its own `--output` directory, because the reports are named after their files and `summary.txt` is written for each run.
+`suspend` removes every node of the cluster and adds nodes again, so it needs an installation of its own.
+Off kind, `--suspend-command` and `--resume-command` name the command lines that do this, which run from `reference-platform/services`; on GKE they are the commands of the deployment tool, with `--yes` and the deployment's `--state-prefix`:
+
+```bash
+uv run python ../tests/cluster/run_stage.py suspend --cluster-context "${context}" --cluster-profile gke \
+  --staging-image "${worker}" --output ../../test-results/gke/suspend --time-limit 7200 \
+  --suspend-command "python3 ../tools/gke_deployment.py suspend --project PROJECT --yes" \
+  --resume-command "python3 ../tools/gke_deployment.py resume --project PROJECT --yes"
+```
+
 `hosted-local-route` is the hosted stage's last step, which needs the local model route first:
 
 ```bash
@@ -1694,8 +1805,7 @@ The GKE profile differs from the kind profile where the cluster does:
 - GKE's own admission refuses a Service with an external address, and its webhook for the annotation `cloud.google.com/neg` refuses a malformed value of it, before the platform's policies decide; the tests accept either refusal on GKE and only the platform's on kind, and also send a well-formed other value of that annotation, which only the platform refuses.
 - The API server adds the node's topology labels to a pod when it binds it, which the label rules of the staging and gateway pod policies refuse in an update; the platform creates, reads and deletes these pods and never updates them, so the admission tests send updates and copies of a pod with the labels the pod was created with.
 - A project data volume on a Persistent Disk has `lost+found` at its root, which the worker's read-only mount shows beside the datasets.
-- A connection to a Service without endpoints is not refused, so a request to a stopped local model runtime lasts until LiteLLM's request timeout for each of its attempts; the test bounds it by the installed timeout.
-- GPU tasks run on the nodes of the installed `gpu.nodeSelector`, the NVIDIA L4 node pool, which scales from zero; a GPU task must start within `jobs.startDeadlineSeconds`, which includes adding a node.
+- GPU tasks run on the nodes of the installed `gpu.nodeSelector`, the NVIDIA L4 node pool, which scales from zero; a GPU task's worker must start within `jobs.startDeadlineSeconds`, which includes adding a node, and the executor's wait for the GPU driver counts against the task's run time limit.
 
 The hosted failure cases stop the local runtime, withdraw a session's model access and interrupt model requests, so on either cluster they require an installation that serves only the synthetic fixture models.
 
@@ -1706,6 +1816,24 @@ Some tests and steps run only on kind:
 - The observation of published images, which `PUBLISHED_IMAGE_RECORD` enables, reads the image manifests from the content store of each kind node through `docker exec`.
 - [Worker Qualification](#worker-qualification) builds its images and pushes them to the kind cluster's registry.
 
+### Restore on GKE
+
+On GKE, the deployment tool backs up and restores between the two phases of the [restore test](#restore-stage), on a deployment with `--backup` and the test fixtures.
+Both phases take the same `--restore-record` file, which holds digests of the stores and the events of the two test conversations:
+
+```bash
+uv run python ../tests/cluster/run_stage.py restore-seed --cluster-context "${context}" --cluster-profile gke \
+  --staging-image "${worker}" --output ../../test-results/gke/restore-seed --restore-record restore-record.json
+python3 ../tools/gke_deployment.py remove --project PROJECT --keep-backups
+python3 ../tools/gke_deployment.py deploy --project PROJECT --images IMAGES --values VALUES --backup --restore BACKUP
+bash ../tests/cluster/resolve-test-hosts.sh "${context}"
+uv run python ../tests/cluster/run_stage.py restore-verify --cluster-context "${context}" --cluster-profile gke \
+  --staging-image "${worker}" --output ../../test-results/gke/restore-verify --restore-record restore-record.json
+```
+
+`BACKUP` is the final backup that `remove --keep-backups` took and named.
+After a restore from a scheduled backup, which was taken at another time than the record, `--restore-stores-only` limits the verify phase to the checks that still hold: every store is readable, the claims have their names and are bound, and sign-in works.
+
 ### Identity Provider Stage
 
 The stage `identity-provider` runs `tests/cluster/test_identity_provider.py` on an installation of its own with `tests/cluster/values-identity-provider.yaml` after the fixtures and the cluster's values.
@@ -1713,3 +1841,16 @@ The file names a synthetic institution as the provider and describes the Secret 
 The stage runs by hand on that installation, and its last test runs `helm upgrade` on the release, which the chart refuses.
 The test creates the institution as the realm `synthetic-institution` of the platform's own Keycloak, signs a named administrator, a group member and a person without a project in through it, and checks the administrator role and `provider_email` in the control service's tokens, the loss of the role after leaving the group, that the person without a project sees none, that the password and profile actions show no form, a fresh sign-in at the provider, the command line's device sign-in, that an answer without `auth_time` is refused, the refusal of an upgrade that changes the provider and, with a `keycloak.url`, that the public route serves the sign-in.
 It removes the realm and the accounts afterwards, also those that an interrupted run left behind, and on an installation without a provider it skips every test.
+
+### Unschedulable Task Installation
+
+`test_job_service.py::test_a_task_that_no_node_takes_is_reported_as_such` runs on an installation of its own with `tests/cluster/values-unschedulable-task.yaml` after the fixtures and the cluster's values, on kind or GKE.
+The file adds a label that no node carries to `gpu.nodeSelector` and sets `jobs.startDeadlineSeconds` to 30 seconds.
+The test submits a GPU task, whose worker pod no node can take, and expects the task to fail as one whose worker could not be scheduled on any node.
+On any other installation it skips, and the other tests of `test_job_service.py` need GPU nodes, so run only this test there:
+
+```bash
+uv run pytest -c pyproject.toml --rootdir=.. \
+  "../tests/cluster/test_job_service.py::test_a_task_that_no_node_takes_is_reported_as_such" \
+  --cluster-context "${context}" --cluster-profile gke
+```

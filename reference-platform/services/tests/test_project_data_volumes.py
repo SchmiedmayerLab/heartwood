@@ -226,6 +226,29 @@ def test_three_failed_copies_fail_the_launch_and_leave_the_claim_unattachable(
     assert fixture.claim()["metadata"]["labels"]["openshell.ai/sandbox-attachable"] == "true"
 
 
+def test_failed_copies_refuse_a_new_volume_and_keep_a_session_with_a_complete_one(
+    fixture: Fixture,
+) -> None:
+    fixture.kubernetes.job_outcomes = ["Complete"]
+    first = fixture.fill()
+    assert first is not None
+    # Every further copy of the content fails, as while the object store lacks an object.
+    fixture.kubernetes.job_outcomes = ["Failed", "Failed", "Failed"]
+    other = ("fedcba9876543210", "hw-s-fedcba9876543210", "researcher-2", "demo")
+    with pytest.raises(SessionError, match="could not be copied"):
+        fixture.project_data.fill(*other)
+    claims = f"/api/v1/namespaces/{other[1]}/persistentvolumeclaims"
+    incomplete = fixture.kubernetes.objects[f"{claims}/{claim_name(fixture.data.content)}"]
+    assert "openshell.ai/sandbox-attachable" not in incomplete["metadata"]["labels"]
+    # The session whose volume is complete launches without a copy.
+    jobs = len(fixture.created(_JOBS))
+    assert fixture.fill() == first
+    assert len(fixture.created(_JOBS)) == jobs
+    # Once a copy succeeds again, the refused launch completes.
+    fixture.kubernetes.job_outcomes = ["Complete"]
+    assert fixture.project_data.fill(*other) is not None
+
+
 def test_a_catalog_change_during_the_copy_fails_the_launch(fixture: Fixture) -> None:
     fixture.kubernetes.job_outcomes = ["Failed"]
     original = fixture.data._handle

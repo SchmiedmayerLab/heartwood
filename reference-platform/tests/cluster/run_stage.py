@@ -14,11 +14,19 @@ fresh cluster credentials. The stages are those of the Kubernetes Qualification 
 hosted-local-route is the hosted stage's last step, which needs the platform upgraded to
 the local model route first. The worker stage runs the two hosted worker tests that the
 workflow's worker stage runs to observe published images; the managed worker qualification
-of deploy/qualify-kubernetes-worker.py, the rest of that stage, needs a kind cluster. Units
-are named after their files, so give each stage its own output directory.
+of deploy/qualify-kubernetes-worker.py, the rest of that stage, needs a kind cluster. The
+suspend stage removes every node of the cluster and adds nodes again; off kind it runs the
+command lines of --suspend-command and --resume-command for that. The restore-seed stage
+runs the seed phase of the restore test and writes the file of --restore-record; after
+the platform was backed up and restored into a new cluster, the restore-verify stage reads
+that file and checks the restored platform, with --restore-stores-only only what holds
+for a backup taken at another time. Units are named after their files, so give each stage
+its own output directory.
 
 Usage: python ../tests/cluster/run_stage.py STAGE --cluster-context CONTEXT --output DIRECTORY
 [--cluster-profile gke] [--staging-image IMAGE] [--time-limit SECONDS] [--wrapper PROGRAM]
+[--suspend-command COMMAND --resume-command COMMAND]
+[--restore-record FILE [--restore-stores-only]]
 from reference-platform/services, after uv sync --locked.
 """
 
@@ -56,6 +64,10 @@ _OBSERVED = (
     "test_hosted_worker.py::test_the_gateway_discovers_the_route_models_with_its_discovery_key",
     "test_hosted_worker.py::test_an_approved_tool_call_runs_in_the_worker_through_the_model_route",
 )
+# The removal of every node, on a cluster of its own.
+_SUSPEND = ("test_suspend_resume.py",)
+# The restore into a new cluster, in two phases with the backup and the restore between.
+_RESTORE = ("test_restore.py",)
 # The sign-in through an identity provider, on an installation with
 # values-identity-provider.yaml.
 _IDENTITY_PROVIDER = ("test_identity_provider.py",)
@@ -67,6 +79,9 @@ STAGES = (
     "gateways",
     "worker",
     "identity-provider",
+    "suspend",
+    "restore-seed",
+    "restore-verify",
 )
 
 
@@ -84,7 +99,7 @@ def _path(test: str) -> str:
 
 def platform_files(directory: Path = _TESTS) -> list[str]:
     """The test files of the platform stage: every file that no other stage names."""
-    named = {*_HOSTED, *_END_TO_END, *_GATEWAYS, *_IDENTITY_PROVIDER}
+    named = {*_HOSTED, *_END_TO_END, *_GATEWAYS, *_IDENTITY_PROVIDER, *_SUSPEND, *_RESTORE}
     return sorted(path.name for path in directory.glob("test_*.py") if path.name not in named)
 
 
@@ -123,8 +138,15 @@ def units(stage: str, directory: Path = _TESTS) -> list[Unit]:
             )
             for name in _GATEWAYS
         ]
-    if stage == "identity-provider":
-        return [Unit(Path(name).stem, (_path(name),)) for name in _IDENTITY_PROVIDER]
+    if stage in ("identity-provider", "suspend"):
+        names = _IDENTITY_PROVIDER if stage == "identity-provider" else _SUSPEND
+        return [Unit(Path(name).stem, (_path(name),)) for name in names]
+    if stage in ("restore-seed", "restore-verify"):
+        phase = stage.removeprefix("restore-")
+        return [
+            Unit(f"test_restore_{phase}", (_path(name), "--restore-phase", phase))
+            for name in _RESTORE
+        ]
     if stage == "worker":
         return [Unit("test_hosted_worker_observed", tuple(_path(test) for test in _OBSERVED))]
     raise ValueError(f"unknown stage {stage!r}")
@@ -138,6 +160,11 @@ def command(unit: Unit, options: argparse.Namespace, output: Path) -> list[str]:
     arguments += ["--cluster-profile", options.cluster_profile]
     if options.staging_image:
         arguments += ["--staging-image", options.staging_image]
+    for option in ("suspend_command", "resume_command", "restore_record"):
+        if getattr(options, option):
+            arguments += [f"--{option.replace('_', '-')}", getattr(options, option)]
+    if options.restore_stores_only:
+        arguments.append("--restore-stores-only")
     arguments += ["-o", "junit_family=xunit1", "--junitxml", str(output / f"{unit.name}.xml")]
     arguments += ["-p", "no:cacheprovider", "-v", "--tb=short"]
     return arguments
@@ -193,6 +220,14 @@ def main(arguments: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--time-limit", type=int, default=3600, help="seconds per file")
     parser.add_argument("--wrapper", help="a program that runs each pytest process")
+    parser.add_argument("--suspend-command", help="a command line that removes every node")
+    parser.add_argument("--resume-command", help="a command line that adds the nodes again")
+    parser.add_argument("--restore-record", help="the file of the restore test's seed phase")
+    parser.add_argument(
+        "--restore-stores-only",
+        action="store_true",
+        help="verify only what holds for a backup taken at another time than the record",
+    )
     options = parser.parse_args(arguments)
     # A terminated runner stops its pytest process as an interrupted one does.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))

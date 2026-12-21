@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import socket
 import subprocess
 import time
@@ -159,30 +160,32 @@ def test_a_key_reaches_the_local_model_through_litellm(proxy: Proxy) -> None:
 
 # The retries of LiteLLM's router when litellm_settings has no num_retries.
 _LITELLM_RETRIES = 2
+# Time for LiteLLM's own work and the router's waits between attempts.
+_LITELLM_MARGIN = 20
 
 
-def unreachable_runtime_seconds(configuration: dict[str, Any]) -> int:
+def unreachable_runtime_seconds(configuration: dict[str, Any], environment: dict[str, str]) -> int:
     """How long LiteLLM may take to fail a request to a runtime that it cannot reach.
 
-    A Service without endpoints refuses connections on kind, so the request fails at once.
-    Where the cluster's data plane does not refuse them, each attempt lasts LiteLLM's
-    request_timeout, the bound of inference.requestTimeoutSeconds, and the router retries.
+    A Service without endpoints refuses connections on kind and drops them on GKE. Either
+    way an attempt ends within the connect bound of inference.connectTimeoutSeconds, which
+    LiteLLM's container receives, and the router retries.
     """
-    settings = configuration["litellm_settings"]
-    attempts = int(settings.get("num_retries", _LITELLM_RETRIES)) + 1
-    return int(settings["request_timeout"]) * attempts + 30
+    attempts = int(configuration["litellm_settings"].get("num_retries", _LITELLM_RETRIES)) + 1
+    bound = float(environment["HEARTWOOD_MODEL_CONNECT_TIMEOUT_SECONDS"])
+    # The bound is meaningful only below the request timeout of a single attempt.
+    assert bound < float(configuration["litellm_settings"]["request_timeout"]), bound
+    return math.ceil(bound * attempts) + _LITELLM_MARGIN
 
 
 def _stopped_runtime_seconds(cluster: Cluster) -> int:
-    """The time limit of a request to the stopped runtime."""
-    if cluster.on_kind:
-        return 60
+    """The time limit of a request to the stopped runtime, from the installed settings."""
     result = cluster.kubectl(
         "get", f"--namespace={PLATFORM}", "configmap", "litellm", "--output=json"
     )
     assert result.returncode == 0, result.stderr
     configuration = yaml.safe_load(json.loads(result.stdout)["data"]["config.yaml"])
-    return unreachable_runtime_seconds(configuration)
+    return unreachable_runtime_seconds(configuration, _litellm_environment(cluster))
 
 
 def _scale(cluster: Cluster, replicas: int) -> None:
@@ -288,6 +291,83 @@ def _squatter(cluster: Cluster, probe_image: str, directory: Path) -> dict[str, 
     }
 
 
+def _require_connection_error(status: int, answer: Any) -> None:  # noqa: ANN401
+    """LiteLLM's answer to a request whose model backend accepted no connection."""
+    assert status == 500, answer
+    assert "Connection error" in answer["error"]["message"], answer
+
+
+def _litellm_environment(cluster: Cluster) -> dict[str, str]:
+    result = cluster.kubectl(
+        "get", f"--namespace={PLATFORM}", "deployment", "litellm", "--output=json"
+    )
+    assert result.returncode == 0, result.stderr
+    (container,) = [
+        item
+        for item in json.loads(result.stdout)["spec"]["template"]["spec"]["containers"]
+        if item["name"] == "litellm"
+    ]
+    return {item["name"]: item["value"] for item in container["env"] if "value" in item}
+
+
+def _connect_bound(cluster: Cluster) -> float:
+    return float(_litellm_environment(cluster)["HEARTWOOD_MODEL_CONNECT_TIMEOUT_SECONDS"])
+
+
+# Accepts connections and holds them without reading or answering.
+_SILENT = (
+    "import socket\n"
+    "listener = socket.create_server(('', 8443))\n"
+    "held = []\n"
+    "while True:\n"
+    "    held.append(listener.accept())\n"
+)
+
+
+def _silent_runtime(cluster: Cluster) -> dict[str, object]:
+    """A server with the runtime's labels that never answers, from the services image."""
+    result = cluster.kubectl(
+        "get", f"--namespace={PLATFORM}", "deployment", "synthetic-model", "--output=json"
+    )
+    assert result.returncode == 0, result.stderr
+    (container,) = json.loads(result.stdout)["spec"]["template"]["spec"]["containers"]
+    return {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": "hw-silent-runtime",
+            "namespace": PLATFORM,
+            "labels": {
+                "app.kubernetes.io/name": "heartwood-platform",
+                "app.kubernetes.io/instance": "heartwood-platform",
+                "app.kubernetes.io/component": "llama-server",
+            },
+        },
+        "spec": {
+            "automountServiceAccountToken": False,
+            "terminationGracePeriodSeconds": 0,
+            "securityContext": {
+                "runAsNonRoot": True,
+                "runAsUser": 65532,
+                "seccompProfile": {"type": "RuntimeDefault"},
+            },
+            "containers": [
+                {
+                    "name": "silent",
+                    "image": container["image"],
+                    "command": ["/opt/heartwood-platform/.venv/bin/python", "-I", "-c", _SILENT],
+                    "ports": [{"name": "https", "containerPort": 8443}],
+                    "securityContext": {
+                        "allowPrivilegeEscalation": False,
+                        "capabilities": {"drop": ["ALL"]},
+                        "readOnlyRootFilesystem": True,
+                    },
+                }
+            ],
+        },
+    }
+
+
 def test_a_stopped_or_squatted_runtime_fails_the_request_and_receives_no_prompt(
     proxy: Proxy, probe_image: str
 ) -> None:
@@ -295,9 +375,30 @@ def test_a_stopped_or_squatted_runtime_fails_the_request_and_receives_no_prompt(
     key = proxy.generate([LOCAL], WORKER_ROUTES, 1.0)
     try:
         _scale(cluster, 0)
+        # LiteLLM fails the request as it fails a refused connection, whether the cluster
+        # refuses the connection or drops it, within the connect bound of each attempt.
         stopped = _stopped_runtime_seconds(cluster)
+        started = time.monotonic()
         status, answer = proxy.chat(key, LOCAL, max_tokens=8, max_time=stopped)
-        assert status >= 500, answer
+        _require_connection_error(status, answer)
+        assert time.monotonic() - started < stopped
+        # A runtime that accepts the connection and never answers the TLS handshake holds
+        # each attempt until the connect bound, on every cluster.
+        cluster.apply(_silent_runtime(cluster))
+        ready = cluster.kubectl(
+            "wait",
+            f"--namespace={PLATFORM}",
+            "--for=condition=Ready",
+            "pod/hw-silent-runtime",
+            "--timeout=120s",
+        )
+        assert ready.returncode == 0, ready.stderr
+        started = time.monotonic()
+        status, answer = proxy.chat(key, LOCAL, max_tokens=8, max_time=stopped)
+        elapsed = time.monotonic() - started
+        _require_connection_error(status, answer)
+        assert _connect_bound(cluster) <= elapsed < stopped, elapsed
+        cluster.kubectl("delete", f"--namespace={PLATFORM}", "pod/hw-silent-runtime", "--wait")
         with TemporaryDirectory(prefix="squatter-") as name:
             cluster.apply(_squatter(cluster, probe_image, Path(name)))
         ready = cluster.kubectl(
@@ -309,7 +410,7 @@ def test_a_stopped_or_squatted_runtime_fails_the_request_and_receives_no_prompt(
         )
         assert ready.returncode == 0, ready.stderr
         status, answer = proxy.chat(key, LOCAL, max_tokens=8)
-        assert status >= 500, answer
+        assert status == 500, answer
         logs = cluster.kubectl("logs", f"--namespace={PLATFORM}", "pod/hw-squatter")
         output = logs.stdout + logs.stderr
         # LiteLLM connected and refused the squatter's certificate before sending anything.
@@ -317,7 +418,8 @@ def test_a_stopped_or_squatted_runtime_fails_the_request_and_receives_no_prompt(
         assert "chat/completions" not in output
         assert "Say hello" not in output
     finally:
-        cluster.kubectl("delete", f"--namespace={PLATFORM}", "pod/hw-squatter", "--wait")
+        for pod in ("pod/hw-silent-runtime", "pod/hw-squatter"):
+            cluster.kubectl("delete", f"--namespace={PLATFORM}", pod, "--wait")
         cluster.kubectl("delete", f"--namespace={PLATFORM}", "secret/hw-squatter-tls")
         _scale(cluster, 1)
         proxy.call(proxy.master, "POST", "/key/delete", {"keys": [key]})

@@ -7,7 +7,9 @@
 
 # Creates a kind cluster with Calico from a pinned, hash-verified upstream manifest, the
 # prerequisites that install-prerequisites.sh installs, and a local registry
-# NAME-registry.internal for images that are built for the cluster. Every kubectl call
+# NAME-registry.internal for images that are built for the cluster. A registry that an
+# earlier cluster of the name left, deleted with kind and not with delete-cluster.sh, is
+# used again with its images. Every kubectl call
 # names the cluster's context, and kind writes to the kubeconfig that KUBECONFIG selects.
 # With --gpu-node, the cluster has a second node NAME-worker that stands in for a GPU
 # node: it carries the label heartwood.platform/simulated-gpu=true and the taint
@@ -63,8 +65,10 @@ kind create cluster --name "${name}" --image "${node_image}" --config "${config}
 # TLS. push-image.sh pushes to it from a container on that network. Its name on the
 # network has a dot, because the worker deployment accepts an image repository only
 # on localhost or on a host name with a dot.
-docker run --detach --name "${name}-registry" --network kind --network-alias "${registry}" \
-  "${registry_image}" >/dev/null
+if ! docker container inspect "${name}-registry" >/dev/null 2>&1; then
+  docker run --detach --name "${name}-registry" --network kind --network-alias "${registry}" \
+    "${registry_image}" >/dev/null
+fi
 for node in $(kind get nodes --name "${name}"); do
   # On hosts with DMI, the kind node bind-mounts files over its product name and UUID in
   # /sys. The kernel then refuses a new sysfs mount in a user namespace, so pods with

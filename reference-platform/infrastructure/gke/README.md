@@ -12,7 +12,7 @@ SPDX-License-Identifier: MIT
 
 This OpenTofu configuration defines the Google Kubernetes Engine (GKE) cluster for the reference platform.
 It holds every cloud-specific setting of that deployment.
-`../../tools/gke_deployment.py` deploys the platform on it with one command and removes it with another.
+`../../tools/gke_deployment.py` deploys, backs up, suspends, resumes and removes the platform on it, each with one command, and restores a backup into a new cluster.
 
 ## Deploy
 
@@ -38,7 +38,7 @@ The command:
 4. applies the plan and fetches the cluster's credentials into the kubeconfig that `KUBECONFIG` selects;
 5. installs the [cluster prerequisites](../../README.md#cluster-prerequisites) with the data plane Service as a load balancer at the reserved address, and checks the node requirements with `check-node-requirements.sh`;
 6. installs or upgrades the chart release `heartwood-platform` with `values-gke.yaml`, the image values, the deployment's values and the values that follow from the OpenTofu outputs: the chart's Gateway with the GatewayClass `heartwood`, the namespace and pod labels of the Envoy data plane, and the pod address range as the trusted proxy source;
-7. waits until the platform's deployments are available, the certificate is issued when a DNS zone is given, the Gateway is programmed and its load balancer has the reserved address;
+7. waits until the platform's deployments are available and its stateful sets are rolled out, the certificate is issued when a DNS zone is given, the Gateway is programmed and its load balancer has the reserved address;
 8. completes a TLS handshake with the console host at the reserved address, and prints the addresses.
 
 In the handshake, a certificate from Let's Encrypt must be trusted by the machine that runs the command and name the host; a certificate of the platform CA, of the Let's Encrypt staging environment or from the operator's `control.gateways.gateway.certificateSecret` is not verified, and the output says so.
@@ -46,7 +46,7 @@ In the handshake, a certificate from Let's Encrypt must be trusted by the machin
 A second run with the same inputs asks nothing and reports no changes: OpenTofu plans no change, and the release's description holds a digest of the chart, the prerequisite scripts with their pinned sources, every values file and the certificate request of its last installation.
 The run still applies the prerequisites again and checks the node requirements and the platform's health.
 An interrupted run can be started again and continues from the state it finds.
-A release that an interrupted run left pending is rolled back to its last revision first, or uninstalled when its first installation did not finish.
+A release that an interrupted run left pending is rolled back to its last revision first, or uninstalled when its first installation did not finish; a run with `--restore` does neither, as [Restore](#restore) describes.
 OpenTofu releases its state lock when it is interrupted; a lock that remains after a machine stopped is released with `tofu force-unlock` and the lock ID from the error.
 `--yes` skips the question.
 `remove` takes the same `--state-prefix`, and stops before it asks when the state under that prefix holds no resource while the cluster exists.
@@ -84,6 +84,144 @@ A later deployment without `--dns-zone` removes the records and the DNS-01 servi
 
 Without a DNS zone, the console host and the session domain come from `--values`, the listeners present certificates of the platform CA, and the operator points those names at the printed address.
 
+## Suspend and Resume
+
+> [!WARNING]
+> A suspension ends every agent turn and batch task that runs on the cluster and discards the data on the nodes' own storage.
+
+```bash
+python3 reference-platform/tools/gke_deployment.py suspend --project PROJECT
+python3 reference-platform/tools/gke_deployment.py resume --project PROJECT
+```
+
+`suspend` removes every node of the cluster and keeps the cluster, the disks of the platform's volumes, the reserved address, the load balancer and every Kubernetes object.
+It shows the project's resources with their estimated cost and the node pools it changes, and asks before it changes anything.
+It then disables autoscaling of every node pool, so the autoscaler cannot add a node to one pool while another is resized, and resizes the pools' managed instance groups to zero through Compute Engine, as the [spend limit](#spend-limit) function resizes them, because GKE's own resize of a node pool to zero has replaced the pool's node instead of removing it.
+It waits until the instance groups hold no instance, and fails when the target size of a group was raised again meanwhile.
+It ends with an inventory of the project, each resource with its estimated cost, and exits with a non-zero status when a VM of the cluster is left.
+The cost of what stays continues: the cluster management fee, the disks, the address and the forwarding rule.
+With a [backup plan](#backup-and-restore), `suspend` pauses the plan's schedule, because a cluster without nodes takes no backup, and `resume` continues it; the spend limit function does not pause it, so backups fail until `suspend` runs, which pauses it also when no node is left, or the cluster is resumed.
+
+`resume` shows the project's resources and the estimated cost of the running deployment, and asks before it enables autoscaling of each node pool again with the bounds of the OpenTofu state.
+The autoscaler then adds nodes for the platform's pending pods.
+When no node is ready within six minutes, the command resizes the instance groups of each pool whose lower bound is above zero, the `system` pool, to that bound.
+It waits until the platform is healthy as `deploy` does: the deployments are available, the stateful sets are rolled out, the Gateway is programmed with its load balancer at the reserved address, and a TLS handshake with the console host completes.
+[Suspension](../../README.md#suspension) describes what the platform keeps and what researchers see afterwards.
+
+Both commands take `--state-prefix` and `--yes`, and can be run again after an interruption; a cluster that is already suspended or running is checked again without a question.
+
+## Backup and Restore
+
+> [!WARNING]
+> A backup holds every credential of the platform and all of its data.
+> A backup plan and its backups are billed until they are deleted, also after the cluster is removed.
+
+The platform's state lies on the volumes of its cluster.
+With `--backup`, the deployment keeps a backup plan of [Backup for GKE](https://cloud.google.com/kubernetes-engine/docs/add-on/backup-for-gke/concepts/backup-for-gke), which stores backups outside the cluster, in the cluster's region.
+The option is off by default; a deployment without it has no plan, no agent in the cluster and no cost of either.
+
+```bash
+python3 reference-platform/tools/gke_project.py setup --project PROJECT --backup
+python3 reference-platform/tools/gke_deployment.py deploy --project PROJECT \
+  --images values-published.yaml --values deployment.yaml --backup
+```
+
+`setup --backup` enables the Backup for GKE API and grants the operator `roles/gkebackup.admin`.
+`deploy --backup` enables the Backup for GKE agent in the cluster and creates the plan, named after the cluster.
+`--backup` is given on every run of such a deployment, like the DNS options; a run that would delete the plan stops before it asks.
+Each such run continues a paused schedule once the platform is healthy.
+`--backup-schedule CRON` sets the schedule in UTC, daily at 09:17 by default, and `--backup-retain-days DAYS` the days after which a backup is deleted, 30 by default.
+
+The plan covers the namespaces `heartwood-platform` and `heartwood-sessions`, with their Secrets and a Persistent Disk snapshot of each volume: the databases of the control, data and job services, PostgreSQL with the Keycloak and LiteLLM data, the object store, and the home volume of each session.
+The session namespaces `hw-s-*` and the job namespaces `hw-jobs-*` are outside the plan, because the control service and the chart create them again.
+The fee of a plan counts its namespaces, so the plan costs the same for any number of sessions and projects; `deploy` and the [cost check](#cost-check) show the estimate.
+A backup holds at most 1,000 volume claims of a namespace.
+
+### Scheduled Backups
+
+A scheduled backup runs while the platform runs and does not stop it.
+Each volume is backed up as it was on disk at one moment, as after a loss of power, which every store of the platform recovers from at its next start.
+The volumes of one backup are not taken at the same moment, so an operation that changed two stores during the backup can be in one and not in the other.
+After a restore from a scheduled backup, the platform settles such operations as follows:
+
+| Stores | State after the restore |
+|---|---|
+| A compute reservation without a job record, or with a job record that is settled | The job service settles the reservation at its next reconciliation: at no run time without a record, with the recorded run time otherwise |
+| A session whose worker key the model proxy does not have | The control service counts the key's whole budget as estimated spending; the session launches with nothing left to spend, or is deleted |
+| A session that is marked for revocation | The control service removes its access at its start, and settles it then or at the next start |
+| A member without a Keycloak user, or a user without membership | The person signs in as a new user or is not a member; an administrator invites them again |
+| An object store without an object of the data catalog | The catalog is part of the chart values, and the installation of the chart that follows the restore writes every catalog object into the store again |
+| An object store with an object that the catalog does not name | The object is not listed and not copied; a batch task of the project that names its identifier still reads it |
+| An object store without all objects of a mounted dataset version | The chart does not write mounted versions, and sessions mount what the store holds, also those launched before the version is published again; `deploy --restore` names the projects that mount a version; publish and verify each version again with the store's root account, as [Restore Into a New Cluster](../../README.md#restore-into-a-new-cluster) describes |
+
+The cost check and `deploy` warn when no backup succeeded since the last two scheduled times, when the schedule is paused and when the plan is deactivated.
+
+### Backup on Request
+
+```bash
+python3 reference-platform/tools/gke_deployment.py backup --project PROJECT
+```
+
+`backup` takes a backup that is exact across the stores.
+It asks, and then stops the console, the control service, every session's gateway, the job and data services, the model proxy, Keycloak, the object store and PostgreSQL, takes a backup under the plan, checks that it succeeded and holds the Secrets and a volume of every bound claim, starts the platform again and waits until it is healthy.
+The platform is unavailable meanwhile: turns in progress end as after a [suspension](../../README.md#suspension), sessions read as stopped until their researchers launch them again, and a batch task that writes results meanwhile can fail.
+The platform also starts again when the backup fails or the command is interrupted, and the command then deletes that backup, which is not exact; when it cannot, it names the backup.
+Writers that a backup left stopped, for example when its machine stopped, are started by the next `backup`, `deploy` or `resume`.
+The command prints the backup's name and the time at which its retention ends.
+
+### Restore
+
+```bash
+python3 reference-platform/tools/gke_deployment.py deploy --project PROJECT \
+  --images values-published.yaml --values deployment.yaml --backup --restore BACKUP
+```
+
+`deploy --restore` restores a backup into a new cluster of the same project and region.
+`BACKUP` is the name of a backup of the deployment's plan, as `backup` and `remove --keep-backups` print it and the cost check lists the newest ones; the other arguments are those of the lost deployment.
+The command:
+
+1. reads the backup and stops before any change when it did not succeed, holds no Secrets or volume data, lacks one of the two namespaces or holds no volume of the control service's database or of PostgreSQL;
+2. takes the kept plan into the OpenTofu state and plans the cluster at the Kubernetes minor version of the backup's cluster, because Backup for GKE restores into the backup's minor version or one of up to three minor versions above it; when the release channel no longer offers that version, it plans the lowest offered one in that range, and it stops before any change when the channel offers none;
+3. shows the cost, the changes and the backup with its time, and asks;
+4. creates the cluster and installs the prerequisites as `deploy` does;
+5. stops when the cluster already holds the release or a volume claim of the platform, or runs a minor version below the backup's or more than three above it; Backup for GKE refuses the restore into a version that it does not support;
+6. creates the two namespaces, pauses the plan's schedule, and creates a restore plan and a restore, which brings back the volume claims of both namespaces with their volumes, the Secrets of `heartwood-platform` and the realm file `keycloak-realm`, and checks that every claim is bound and the Secrets exist;
+7. stops when the chart of this checkout, the issuer or the PostgreSQL image differs from what the restored objects record;
+8. installs the chart, waits until the platform is healthy, deletes the restore plan, continues the plan's schedule and names the projects that mount a dataset version.
+
+Nothing else comes from the backup: no pod, Job, Service, route, policy or cluster-scoped object.
+The chart finds the restored Secrets and keeps their values, so the databases, the platform CA, the actor key and the researcher identifiers stay valid.
+The public certificate is issued again, and Helm's records of the lost release are left out, so the chart is installed anew.
+
+A run that was interrupted is given again with the same arguments.
+It checks the restored state, restores what is missing, and never uninstalls or rolls back the release: it deletes Helm's records of an unfinished installation and installs again over the restored state.
+Until the restore is complete, a run without `--restore` stops before it installs or uninstalls the chart.
+Once the platform runs, later runs leave `--restore` out; a run with it is refused, because the cluster holds the platform.
+
+After a restore:
+
+- every session reads as stopped; a launch creates its namespace again and gives it a new worker key that carries the spending of the earlier one;
+- a turn that ran at the backup reads as interrupted, with the outcome of its approved actions unknown, and no approved action is sent again; the researcher continues in a new conversation;
+- a batch task that ran at the backup ends as failed, and its reservation is settled for the time until the loss was observed, at most its run time limit;
+- a session whose worker key was being replaced at the backup can refuse to launch, because the replacement cannot be completed in a new cluster; it can be deleted, which settles its reservation.
+
+A restore does not bring back:
+
+- changes after the backup: projects, members, allocations, spending, datasets, job records and the work of sessions;
+- removals and rotations after the backup: a removed member, a deleted user, a rotated client secret or model key and a signed-out session are as they were at the backup, so repeat them;
+- turns and batch tasks that were in progress, the session namespaces with their sandboxes and project data copies, which a launch creates again, and the task records and logs of the executor;
+- the public certificate, Helm's history and invitations and requests that expired meanwhile.
+
+A restore into another project or region, and a restore into a cluster that runs the platform, are not offered.
+To return a running platform to a backup, remove the deployment with `--keep-backups` and restore.
+
+### Protection of Backups
+
+Whoever can restore a backup into a cluster administers that platform and reads its data: the backup holds the Keycloak database with its credentials and signing keys, the LiteLLM master key and virtual keys, the key of the platform CA, the actor key, the researcher identifier key and the operator's Secrets of `heartwood-platform`.
+Access to backups is access to the roles of Backup for GKE in the project.
+Grant `roles/gkebackup.admin`, `roles/gkebackup.backupAdmin` and `roles/gkebackup.restoreAdmin` only to those who operate the deployment; `setup` without `--backup` removes the operator's `roles/gkebackup.admin`.
+Backups are encrypted at rest with keys that Google manages, and Backup for GKE stores them in a project that Google manages, so they do not appear among the project's disk snapshots.
+
 ## Remove
 
 > [!WARNING]
@@ -101,8 +239,18 @@ It then:
 3. removes the cluster prerequisites, which waits until the load balancer of the data plane is deleted;
 4. runs `tofu destroy`, which deletes the cluster, its node pools, the address, the DNS records, the network, and the service accounts with their IAM bindings.
 
+While the deployment's backup plan holds backups, the command needs one of two options and stops without a question otherwise:
+
+- `--delete-backups` deletes the backups and the plan before the cluster: it pauses the plan's schedule, so the schedule starts no backup meanwhile, and stops before it deletes anything when a backup is under a delete lock;
+- `--keep-backups` first takes a [backup with the platform stopped](#backup-on-request), pauses the plan's schedule and keeps the plan and its backups outside the OpenTofu state.
+  A cluster without ready nodes, or one that no longer holds the deployed release with the platform's volumes, Secrets and realm file after an interrupted removal, takes no final backup, which the command states before it asks; without any backup it stops.
+
+A plan without backups is deleted with the deployment; when its schedule took a backup by the time the command pauses it, the command stops before it deletes the plan or the cluster and then needs one of the two options.
+With `--keep-backups` the command ends with the kept plan, each backup with its size and the time at which Backup for GKE deletes it, and their estimated cost; `remove --delete-backups` deletes them later, also when the cluster is gone.
+
 It ends with an inventory of the project, each resource with its estimated cost.
 When a resource of the deployment is left, the command names it and exits with a non-zero status.
+Unless `--keep-backups` is given, a backup plan or backup of the deployment that is left counts as well.
 The resources of the deployment are the cluster, the VMs and boot disks of its node pools, the disks that the Persistent Disk CSI driver created for volume claims in the platform's namespaces, the address `CLUSTER-gateway`, and the forwarding rules at that address or of the Service `envoy-gateway-system/heartwood-sessions-gateway`.
 A repeated run continues where an interrupted one stopped, and skips the steps in the cluster when the project's cluster list no longer contains the cluster or lists it as provisioning, stopping or failed.
 What the project setup created stays: the operator and spend limit service accounts, the state bucket, the budget and the spend limit function.
@@ -135,6 +283,8 @@ It then:
 - creates the operator service account `heartwood-operator` with the roles below;
 - creates the state bucket `gs://PROJECT-heartwood-state` in `us-central1` with object versioning, uniform bucket-level access and public access prevention;
 - sets up the spend limit described below;
+- grants the operator `roles/gkebackup.viewer`, with which the cost check and a removal list the backup plans and backups of the project;
+- with `--backup`, enables the Backup for GKE API and grants the operator `roles/gkebackup.admin`, which a deployment with [backups](#backup-and-restore) needs; without `--backup`, it removes that role of the operator;
 - with `--dns-zone ZONE`, grants the operator `roles/dns.admin` on that Cloud DNS managed zone, and removes a binding of that role for the operator on the project; a signed-in account that is not Owner and holds neither `roles/dns.admin` nor `roles/iam.securityAdmin` on the project receives `roles/dns.admin`, which setting the zone's IAM policy needs.
 
 The command lists every account, grant and resource it will add before it asks.
@@ -152,6 +302,7 @@ The command ends with a line that states whether the spend limit is active, and 
 | `heartwood-operator` | `roles/resourcemanager.projectIamAdmin`, with a condition that allows granting and revoking only `roles/container.defaultNodeServiceAccount` | Project |
 | `heartwood-operator` | `roles/pubsub.publisher`, to publish a test notification, with the spend limit only | Project |
 | `heartwood-operator` | `roles/dns.admin`, with `--dns-zone` only | The managed zone `ZONE` |
+| `heartwood-operator` | `roles/gkebackup.viewer`, and `roles/gkebackup.admin` with `--backup` only | Project |
 | Signed-in account | `roles/iam.serviceAccountTokenCreator`, without `--encrypt-to` | `heartwood-operator` |
 | Signed-in account | `roles/pubsub.admin` and `roles/run.admin` with the spend limit, `roles/iam.serviceAccountAdmin` for the bindings on service accounts, and `roles/dns.admin` with `--dns-zone` for the zone's IAM policy, when it is not Owner | Project |
 | `heartwood-spend-limit` | `roles/container.clusterAdmin`, `roles/compute.instanceAdmin.v1`, `roles/run.invoker` | Project |
@@ -234,23 +385,11 @@ The command therefore connects a monthly budget to a function that suspends the 
 
 Cost data reaches the budget with a delay of several hours or more, so the suspension follows the limit with that delay and the cost at that time can exceed the amount.
 Clusters, persistent disks, reserved addresses, load balancers and Kubernetes objects are kept, and their cost continues after a suspension: the cluster management fee, the disks, the addresses and the forwarding rules.
-Data on the nodes themselves is lost with the nodes.
-After a suspension, autoscaling of the node pools stays disabled until `tofu apply` or a manual change enables it again.
+Data on the nodes themselves is lost with the nodes; [Suspension](../../README.md#suspension) describes what the platform keeps.
+After a suspension, autoscaling of the node pools stays disabled until `gke_deployment.py resume`, `tofu apply` or a manual change enables it again.
 
 To continue in a month in which the limit was reached, run the setup again with a higher `--budget`.
-A notification is accepted for 30 minutes after it was sent and its invocation can then run for up to 9 more minutes, the function's timeout, so wait 40 minutes after raising the budget before you resume.
-Then resume in two steps:
-
-1. Run `tofu apply`, which enables autoscaling of the node pools again with their bounds.
-2. Resize the instance group of the `system` node pool to one node:
-
-   ```bash
-   gcloud container node-pools describe system --cluster CLUSTER --zone ZONE --project PROJECT \
-     --format='value(instanceGroupUrls)'
-   gcloud compute instance-groups managed resize GROUP --size 1 --zone ZONE --project PROJECT
-   ```
-
-   `GROUP` is the last part of the URL that the first command prints.
+A notification is accepted for 30 minutes after it was sent and its invocation can then run for up to 9 more minutes, the function's timeout, so wait 40 minutes after raising the budget before you [resume](#suspend-and-resume) with `gke_deployment.py resume`.
 
 `--no-budget` sets up no budget, topic or function and leaves an existing spend limit as it is.
 
@@ -272,10 +411,11 @@ Then resume in two steps:
 | DNS-01 identity | With `dns_zone`, the service account `CLUSTER-dns01` with `roles/dns.admin` on that zone only, which the Kubernetes service account `cert-manager/cert-manager` uses through Workload Identity to answer the DNS-01 challenges of the platform's certificate |
 | Node identity | Dedicated service account with the role `roles/container.defaultNodeServiceAccount` only |
 | Access | Nodes have public addresses; the control plane endpoint accepts authenticated requests from any address |
+| Backup plan | With `backup_enabled`, the Backup for GKE agent in the cluster and a backup plan in the cluster's region, named after the cluster, for the namespaces `heartwood-platform` and `heartwood-sessions` with Secrets and volume data, on `backup_cron_schedule` with `backup_retain_days`; no restore plan, which `gke_deployment.py` creates and deletes for a restore |
 | APIs | Compute Engine and Kubernetes Engine, left enabled on removal |
 
 The configuration creates no service account keys.
-Variables in `variables.tf` set the project, region, zone, cluster name, machine types, autoscaler bounds, pod process limit, and the optional DNS zone and name.
+Variables in `variables.tf` set the project, region, zone, cluster name, machine types, autoscaler bounds, pod process limit, the optional DNS zone and name, the Kubernetes minor version at which the cluster is created, and the backup plan with its schedule and retention.
 The chart values for this cluster are in `../../chart/heartwood-platform/values-gke.yaml`.
 
 ## Cost Check
@@ -284,7 +424,10 @@ The chart values for this cluster are in `../../chart/heartwood-platform/values-
 python3 reference-platform/tools/gke_project.py cost --project PROJECT
 ```
 
-The command lists the project's clusters with their node pools and running nodes, its VMs, disks, reserved addresses and forwarding rules, each with an estimated cost per hour, and the total per hour and per 30 days.
+The command lists the project's clusters with their node pools and running nodes, its VMs, disks, reserved addresses, forwarding rules, and backup plans with their backups, each with an estimated cost per hour, and the total per hour and per 30 days.
+A backup plan is priced by the namespaces of its latest backup, at 9.00 USD per namespace and month, and its backups by their stored size, at 0.045 USD per GiB and month.
+For each plan the command prints its state, its schedule, the number of its backups, the time of its last successful backup and its three newest backups by name, and warns when the plan is deactivated, its schedule is paused, or no backup succeeded since the last two scheduled times.
+The command fails when it cannot list the backup plans, which `roles/gkebackup.viewer` allows.
 The estimates come from a table of `us-central1` list prices in the tool, without discounts, credits, the GKE free tier, network traffic and taxes; a resource that is not in the table is reported as not estimated and left out of the total.
 When the project's log is readable, the command also shows the latest cost and budget that the spend limit function received, with its time.
 The command changes nothing.
@@ -293,8 +436,9 @@ The billing reports in the Google Cloud console remain the reference for the act
 ## Checks
 
 Continuous integration checks the configuration offline with `tofu fmt -check`, `tofu validate` and `tofu test`, which contact no cloud provider.
-The tests in `tests/` plan the configuration against a mock Google provider and check its network policy enforcement, Workload Identity, node metadata, node service account role, GPU node pool, pod process limit, Gateway address, DNS records, DNS-01 identity and the absence of service account keys.
-The tests of `gke_project.py`, `gke_deployment.py`, the cluster prerequisite scripts and the spend limit function in `spend-limit/` run against simulated Google Cloud, OpenTofu, Kubernetes and Helm interfaces.
+The tests in `tests/` plan the configuration against a mock Google provider and check its network policy enforcement, Workload Identity, node metadata, node service account role, GPU node pool, pod process limit, Gateway address, DNS records, DNS-01 identity, the backup plan and the absence of service account keys and restore plans.
+The tests of `gke_project.py`, `gke_deployment.py`, the cluster prerequisite scripts and the spend limit function in `spend-limit/` run against simulated Google Cloud, Backup for GKE, OpenTofu, Kubernetes and Helm interfaces.
+The restore stage of the cluster tests restores the platform's state into a new kind cluster with a [test tool](../../README.md#restore-stage) in place of Backup for GKE.
 
 ## Individual Steps
 

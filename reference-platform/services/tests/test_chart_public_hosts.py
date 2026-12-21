@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import base64
 import json
+import shutil
 import subprocess
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -204,3 +206,57 @@ def test_a_public_keycloak_host_that_collides_or_is_malformed_fails_the_renderin
     result = _run("values-kind.yaml", *_PUBLIC, "--set", setting)
     assert result.returncode != 0
     assert message in result.stderr
+
+
+def test_the_installation_records_its_issuer_and_postgresql_image() -> None:
+    for extra, issuer in (
+        (_PUBLIC, "https://id.dev.example.test/realms/heartwood"),
+        ((), _PROVIDER),
+    ):
+        objects = _render("values-kind.yaml", *extra)
+        secret = _named(objects, "Secret", "heartwood-researcher-ids")
+        assert secret["metadata"]["annotations"]["heartwood.platform/issuer"] == issuer
+        control = _named(objects, "ConfigMap", "heartwood-control")["data"]["configuration.json"]
+        assert json.loads(control)["keycloak"]["issuer"] == issuer
+    (container,) = _named(objects, "StatefulSet", "postgresql")["spec"]["template"]["spec"][
+        "containers"
+    ]
+    recorded = _named(objects, "Secret", "postgresql")["metadata"]["annotations"]
+    assert recorded == {"heartwood.platform/postgresql-image": container["image"]}
+
+
+def _against_recorded(
+    tmp_path: Path, recorded: str, *extra: str
+) -> subprocess.CompletedProcess[str]:
+    """Render the issuer check of an installation over a Secret that records an issuer.
+
+    Without a cluster, Helm's lookup finds no Secret, so a copy of the chart calls the
+    check with the recorded issuer directly.
+    """
+    chart = tmp_path / "heartwood-platform"
+    shutil.copytree(_CHART, chart)
+    (chart / "templates" / "recorded-check.yaml").write_text(
+        '{{- include "heartwood.recordedIssuer" (dict "context" . "recorded" '
+        f"{json.dumps(recorded)}) }}}}\n",
+        encoding="utf-8",
+    )
+    command = [str(chart) if part == str(_CHART) else part for part in _TEMPLATE]
+    return subprocess.run(
+        [*command, "--values", str(_CHART / "values-kind.yaml"), *extra],
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_an_installation_with_another_issuer_than_the_recorded_one_is_refused(
+    tmp_path: Path,
+) -> None:
+    public = "https://id.dev.example.test/realms/heartwood"
+    # The same issuer passes, and so does a Secret from before the issuer was recorded.
+    assert _against_recorded(tmp_path / "a", _PROVIDER).returncode == 0
+    assert _against_recorded(tmp_path / "b", public, *_PUBLIC).returncode == 0
+    assert _against_recorded(tmp_path / "c", "", *_PUBLIC).returncode == 0
+    for directory, recorded, extra in (("d", public, ()), ("e", _PROVIDER, _PUBLIC)):
+        result = _against_recorded(tmp_path / directory, recorded, *extra)
+        assert result.returncode != 0, directory
+        assert f"the Secret heartwood-researcher-ids records {recorded}" in result.stderr

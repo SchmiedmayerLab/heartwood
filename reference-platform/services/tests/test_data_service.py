@@ -439,6 +439,59 @@ def test_copy_refuses_a_plan_whose_objects_do_not_match_its_digest(tmp_path: Pat
         copy(plan, _store(_CONTENT), tmp_path)
 
 
+def test_a_copy_fails_on_an_object_that_the_store_does_not_hold(tmp_path: Path) -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("participants.csv"):
+            return httpx.Response(404)
+        return httpx.Response(200, content=_CONTENT[request.url.path.rsplit("/", 1)[-1]])
+
+    client = httpx.Client(transport=httpx.MockTransport(handle))
+    with pytest.raises(CopyError, match=r"participants\.csv: the object store answered 404"):
+        copy(_copy_plan(_CONTENT), client, tmp_path)
+    # No partial file of the missing object is left in the volume.
+    assert not list(tmp_path.rglob("*participants*"))
+
+
+def test_seeding_again_writes_an_object_that_the_store_lost(tmp_path: Path) -> None:
+    for name, value in {"root-access": "root", "root-secret": "s"}.items():
+        (tmp_path / name).write_text(value)
+    files = {"first": b"one", "second": b"two"}
+    for name, content in files.items():
+        (tmp_path / name).write_bytes(content)
+    settings = SeedSettings(
+        endpoint="https://versitygw:7070",
+        region="us-east-1",
+        ca_file=tmp_path / "ca.crt",
+        root_access_key_file=tmp_path / "root-access",
+        root_secret_key_file=tmp_path / "root-secret",
+        objects=tuple(
+            SeedObject(
+                bucket="hw-project-demo",
+                key=f"datasets/synthetic-cohort/{name}",
+                file=tmp_path / name,
+                sha256=hashlib.sha256(content).hexdigest(),
+            )
+            for name, content in files.items()
+        ),
+    )
+    store: dict[str, bytes] = {}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        store[request.url.path] = request.content
+        return httpx.Response(200)
+
+    client = httpx.Client(transport=httpx.MockTransport(handle))
+    seed(settings, client, lambda: _NOW)
+    complete = dict(store)
+    # The store's volume is restored from a time before the second object was written,
+    # and holds other bytes under the first. The seeding of the next installation
+    # brings both to the catalog's content.
+    del store["/hw-project-demo/datasets/synthetic-cohort/second"]
+    store["/hw-project-demo/datasets/synthetic-cohort/first"] = b"earlier"
+    seed(settings, client, lambda: _NOW)
+    assert store == complete
+
+
 def test_seeding_writes_each_object_and_no_policy(tmp_path: Path) -> None:
     for name, value in {"root-access": "root", "root-secret": "s"}.items():
         (tmp_path / name).write_text(value)

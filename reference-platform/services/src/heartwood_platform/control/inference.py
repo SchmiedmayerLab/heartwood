@@ -16,6 +16,11 @@ discovery key may only list models. The control service keeps the hashes of both
 The proxy charges a request that ends without terminal usage the largest cost of one
 request to its model, so that request also ends within the reservation. Settlement
 reports that estimated part of the spend separately.
+
+A worker key that the proxy does not have cannot be measured, as when the proxy's database
+was restored from an earlier backup than the control service's. Such a key is fenced and
+counts as having spent its whole budget, as an estimate, so the session can still launch
+with nothing left to spend, or be deleted.
 """
 
 from __future__ import annotations
@@ -31,7 +36,13 @@ from decimal import Decimal, localcontext
 from pathlib import Path
 from uuid import uuid4
 
-from heartwood_platform.control.litellm import InferenceGatewayError, LiteLLM, Spend, key_hash
+from heartwood_platform.control.litellm import (
+    InferenceGatewayError,
+    LiteLLM,
+    Spend,
+    UnknownKeyError,
+    key_hash,
+)
 from heartwood_platform.control.openshell import OpenShellProviders, ProviderBinding
 from heartwood_platform.control.prices import PriceSheet
 
@@ -431,11 +442,19 @@ class ManagedInference:
             self._proxy.delete_key(keys.retired)
         return {"model-discovery-key": discovery}
 
-    def _measure(self, token: str) -> Spend:
-        """Return the spend only after the proxy has accounted for every admission."""
+    def _measure(self, token: str, budget: Decimal) -> Spend:
+        """Return the spend only after the proxy has accounted for every admission.
+
+        A key that the proxy does not have is fenced, so it cannot be created later, and
+        its whole ``budget`` is returned as an estimate.
+        """
         deadline = self._monotonic() + self._settle_wait
         while True:
-            spend = self._proxy.drain_key(token)
+            try:
+                spend = self._proxy.drain_key(token)
+            except UnknownKeyError:
+                self._proxy.fence_key_creation(token)
+                return Spend(budget, budget)
             if spend is not None:
                 return spend
             remaining = deadline - self._monotonic()
@@ -477,12 +496,11 @@ class ManagedInference:
 
         spend = rotation.measured
         if spend is None:
-            spend = self._measure(rotation.old_token)
+            spend = self._measure(rotation.old_token, _remaining(keys, keys.carried))
             rotation = replace(rotation, measured=spend)
             self._save_rotation_progress(session, rotation)
         carried = _add(keys.carried, spend)
-        with localcontext(prec=_PRECISION):
-            budget = max(keys.max_budget - carried.amount, Decimal(0))
+        budget = _remaining(keys, carried)
 
         key = self._proxy.rotation_key(rotation.operation_id)
         if key_hash(key) != rotation.new_token:
@@ -542,14 +560,16 @@ class ManagedInference:
             return Spend(Decimal(0))
         rotation = self._rotation(session)
         if keys.settled is None:
+            budget = _remaining(keys, keys.carried)
             if rotation is None or rotation.installed:
-                spend = self._measure(keys.token)
+                spend = self._measure(keys.token, budget)
             else:
                 current = rotation.measured
-                spend = self._measure(keys.token) if current is None else current
+                spend = self._measure(keys.token, budget) if current is None else current
                 if rotation.attempted_at is not None:
                     # A lost provider reply may mean the successor served requests.
-                    spend = _add(spend, self._measure(rotation.new_token))
+                    successor = _remaining(keys, _add(keys.carried, spend))
+                    spend = _add(spend, self._measure(rotation.new_token, successor))
             keys = replace(keys, settled=_add(keys.carried, spend))
             self._store(session, keys)
         self._retire_worker_key(keys.token)
@@ -579,6 +599,12 @@ class ManagedInference:
             connection.execute("DELETE FROM session_provider WHERE session = ?", (session,))
             connection.execute("DELETE FROM session_key_rotation WHERE session = ?", (session,))
             connection.execute("DELETE FROM session_inference_close WHERE session = ?", (session,))
+
+
+def _remaining(keys: _Keys, carried: Spend) -> Decimal:
+    """Return the budget of a session's worker key after what earlier keys carried."""
+    with localcontext(prec=_PRECISION):
+        return max(keys.max_budget - carried.amount, Decimal(0))
 
 
 def _add(first: Spend, second: Spend) -> Spend:

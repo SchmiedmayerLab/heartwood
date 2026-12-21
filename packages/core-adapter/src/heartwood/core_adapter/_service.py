@@ -1079,6 +1079,11 @@ class SessionService:
             return stale
         return outcome[0][0]
 
+    @property
+    def closed(self) -> bool:
+        """Return whether the service is closed, so it records nothing more."""
+        return self._closed
+
     def close(self, *, record_closure: bool = True) -> None:
         """Release backend resources once the command in progress has completed.
 

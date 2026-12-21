@@ -311,6 +311,23 @@ class ManagedWorkerSession:
         """Return whether a deferred close is pending or in progress."""
         return not self._close_settled.is_set()
 
+    @property
+    def close_failed(self) -> bool:
+        """Return whether a requested close ended without closing the session's service.
+
+        The service then still owns the session's records and can record commands until
+        another close succeeds. A close that failed after the service itself closed does not
+        count, since that service records nothing more.
+        """
+        with self._revocation_lock:
+            return (
+                self._close_requested.is_set()
+                and self._close_settled.is_set()
+                and self._closer is None
+                and not self._closed.is_set()
+                and not self._service.closed
+            )
+
     def wait_closed(self, timeout: float | None = None) -> bool:
         """Wait at most ``timeout`` seconds for a deferred close; return whether it succeeded."""
         self._close_settled.wait(_CLOSE_WAIT_SECONDS if timeout is None else timeout)

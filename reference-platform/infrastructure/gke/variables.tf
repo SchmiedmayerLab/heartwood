@@ -88,3 +88,42 @@ variable "dns_name" {
     error_message = "dns_name must be a lowercase DNS name with at least two labels and without a trailing dot."
   }
 }
+
+variable "kubernetes_version" {
+  description = "Kubernetes minor version at which the cluster is created, such as 1.36. GKE chooses the patch version. A restore creates the cluster at the minor version of the backup's cluster, or at the lowest one above it that the release channel offers and that can take the backup. The version of an existing cluster follows its release channel."
+  type        = string
+  default     = "1.36"
+
+  validation {
+    condition     = can(regex("^1[.][0-9]{1,3}$", var.kubernetes_version))
+    error_message = "kubernetes_version must be a minor version such as 1.36."
+  }
+}
+
+variable "backup_enabled" {
+  description = "Enables the Backup for GKE agent in the cluster and creates the backup plan of the platform's namespaces."
+  type        = bool
+  default     = false
+}
+
+variable "backup_cron_schedule" {
+  description = "Cron schedule of the backup plan in UTC, with at least 10 minutes between two backups."
+  type        = string
+  default     = "17 9 * * *"
+
+  validation {
+    condition     = can(regex("^[0-9*/,-]+( [0-9A-Za-z*/,-]+){4}$", var.backup_cron_schedule))
+    error_message = "backup_cron_schedule must be a cron expression of five fields."
+  }
+}
+
+variable "backup_retain_days" {
+  description = "Days after which Backup for GKE deletes a backup."
+  type        = number
+  default     = 30
+
+  validation {
+    condition     = var.backup_retain_days >= 1 && var.backup_retain_days <= 365 && floor(var.backup_retain_days) == var.backup_retain_days
+    error_message = "backup_retain_days must be a whole number from 1 to 365."
+  }
+}

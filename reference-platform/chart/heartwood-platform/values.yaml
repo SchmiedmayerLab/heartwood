@@ -349,7 +349,12 @@ inference:
   # maxInputTokens and maxOutputTokens bound one request; the largest cost of one
   # request is the headroom that each session's key budget leaves to its reservation.
   # litellmParams are the model's LiteLLM parameters, such as model and api_base, and
-  # apiKeySecret names a Secret key that LiteLLM sends as the model's API key.
+  # apiKeySecret names a Secret key that LiteLLM sends as the model's API key. The model's
+  # LiteLLM provider, the prefix of model or custom_llm_provider, is one of openai,
+  # hosted_vllm, anthropic, bedrock, vertex_ai and gemini, whose model calls
+  # connectTimeoutSeconds bounds; of vertex_ai only the Gemini and partner models, which
+  # LiteLLM serves over HTTP. The proxy checks this at its start, which the chart cannot
+  # fully mirror.
   # environment adds variables from Secrets to the LiteLLM container, for parameters
   # that read os.environ/NAME, such as the credentials of a hosted model.
   models: []
@@ -384,6 +389,18 @@ inference:
   # that reaches it is ended and, without usage from the model, charged the largest
   # cost of one request to its model.
   requestTimeoutSeconds: 600
+  # The longest time one call of LiteLLM may take to obtain a connection, once per attempt
+  # of its router, before it fails as a refused connection fails. It covers the name
+  # resolution, with a 5-second timeout per query in the image, every address of the host,
+  # the TLS handshake, and the wait for a free connection of LiteLLM's pool of 500 per host
+  # and 1000 in all; a call that waits longer for a free connection fails as a failed
+  # request. A model backend whose network drops connection attempts then fails within
+  # this bound instead of the request timeout; an established connection keeps
+  # requestTimeoutSeconds for the answer. It bounds every call of LiteLLM's aiohttp
+  # transport, not only those to model backends; the credential exchanges of vertex_ai and
+  # bedrock keep the timeouts of their libraries. The chart refuses a value that is not
+  # below requestTimeoutSeconds.
+  connectTimeoutSeconds: 10
   # A deterministic model for tests, served by the platform services image.
   syntheticModel:
     enabled: false
@@ -522,7 +539,10 @@ jobs:
   workspaceStorage: 1Gi
   # Task images the platform runs, by digest. An empty list denies every task.
   taskImages: []
-  # Seconds a task may wait to start before the job service cancels it.
+  # Seconds a task's Funnel worker may wait to start, including the time to add a node to
+  # an autoscaled pool. A task whose worker pod no node took within it fails as not
+  # schedulable; the job service cancels a task that did not start for another reason no
+  # earlier than 60 seconds after the deadline, at its next refresh after that.
   startDeadlineSeconds: 600
   # ResourceQuota of each project's jobs namespace. The chart adds the GPU quota
   # requests.nvidia.com/gpu from the GPU entitlement and the limits below.

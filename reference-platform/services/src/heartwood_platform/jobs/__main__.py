@@ -29,6 +29,7 @@ from heartwood_platform.jobs.platform import ControlBudgets, ControlContexts
 from heartwood_platform.jobs.records import Records
 from heartwood_platform.jobs.service import (
     IMAGE,
+    SCHEDULING_REPORT_SECONDS,
     URL_MARGIN_SECONDS,
     JobService,
     ProjectPolicy,
@@ -111,9 +112,11 @@ class Settings(_Settings):
     store: StoreSettings
     images: frozenset[str]
     start_deadline_seconds: int = Field(default=600, ge=30, le=86400)
-    # Shorter than the margin of an input URL, so a missed start deadline is enforced
-    # before the task's URLs expire.
-    reconcile_seconds: float = Field(default=60, ge=5, lt=URL_MARGIN_SECONDS)
+    # Shorter than the margin of an input URL less the wait for the executor's report of an
+    # unscheduled task, so a missed start deadline is enforced before the task's URLs expire.
+    reconcile_seconds: float = Field(
+        default=60, ge=5, lt=URL_MARGIN_SECONDS - SCHEDULING_REPORT_SECONDS
+    )
     cpu_profile: str
     gpu_profile: str
     drs_host: str

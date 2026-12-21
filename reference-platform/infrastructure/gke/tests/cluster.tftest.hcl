@@ -132,6 +132,19 @@ run "cluster" {
     error_message = "Without a DNS zone the configuration must create no records and no service account for DNS-01 challenges."
   }
 
+  assert {
+    condition     = google_container_cluster.platform.min_master_version == "1.36"
+    error_message = "The cluster must be created at the default Kubernetes minor version."
+  }
+
+  assert {
+    condition = (
+      length(google_gke_backup_backup_plan.platform) == 0
+      && google_container_cluster.platform.addons_config[0].gke_backup_agent_config[0].enabled == false
+    )
+    error_message = "Without backup_enabled the configuration must create no backup plan and leave the agent off."
+  }
+
   # The configuration is one module without child modules, so its files are the whole
   # configuration.
   assert {
@@ -141,6 +154,105 @@ run "cluster" {
     ])
     error_message = "The configuration must not create or read service account keys."
   }
+
+  # A restore plan that holds restores cannot be destroyed by the provider, so
+  # gke_deployment.py creates and deletes restore plans.
+  assert {
+    condition = alltrue([
+      for file in setunion(fileset(path.module, "**/*.tf"), fileset(path.module, "**/*.tf.json")) :
+      length(regexall("google_gke_backup_restore_plan", file("${path.module}/${file}"))) == 0
+    ])
+    error_message = "The configuration must not declare a restore plan."
+  }
+}
+
+run "backup" {
+  command = plan
+
+  variables {
+    backup_enabled     = true
+    kubernetes_version = "1.37"
+  }
+
+  assert {
+    condition     = google_container_cluster.platform.addons_config[0].gke_backup_agent_config[0].enabled
+    error_message = "With backup_enabled the cluster must run the Backup for GKE agent."
+  }
+
+  assert {
+    condition     = google_container_cluster.platform.min_master_version == "1.37"
+    error_message = "The cluster must be created at the given Kubernetes minor version."
+  }
+
+  assert {
+    condition = (
+      google_gke_backup_backup_plan.platform[0].name == "heartwood-reference"
+      && google_gke_backup_backup_plan.platform[0].location == "us-central1"
+      && google_gke_backup_backup_plan.platform[0].cluster == "projects/synthetic-project/locations/us-central1-a/clusters/heartwood-reference"
+    )
+    error_message = "The backup plan must carry the cluster's name, lie in its region and name the cluster by its path."
+  }
+
+  assert {
+    condition = (
+      google_gke_backup_backup_plan.platform[0].backup_config[0].selected_namespaces[0].namespaces == tolist(["heartwood-platform", "heartwood-sessions"])
+      && google_gke_backup_backup_plan.platform[0].backup_config[0].include_secrets
+      && google_gke_backup_backup_plan.platform[0].backup_config[0].include_volume_data
+    )
+    error_message = "The backup plan must cover exactly the two namespaces of the platform's state, with Secrets and volume data."
+  }
+
+  assert {
+    condition = (
+      google_gke_backup_backup_plan.platform[0].backup_config[0].permissive_mode != true
+      && google_gke_backup_backup_plan.platform[0].backup_config[0].all_namespaces != true
+      && length(google_gke_backup_backup_plan.platform[0].backup_config[0].encryption_key) == 0
+    )
+    error_message = "The backup plan must fail a backup that cannot be restored, and use Google-managed keys."
+  }
+
+  assert {
+    condition = (
+      google_gke_backup_backup_plan.platform[0].backup_schedule[0].cron_schedule == "17 9 * * *"
+      && google_gke_backup_backup_plan.platform[0].backup_schedule[0].paused == false
+      && google_gke_backup_backup_plan.platform[0].retention_policy[0].backup_retain_days == 30
+      && google_gke_backup_backup_plan.platform[0].retention_policy[0].locked != true
+      && google_gke_backup_backup_plan.platform[0].deactivated != true
+    )
+    error_message = "The backup plan must run daily, keep each backup for 30 days and stay changeable."
+  }
+}
+
+run "backup_retention_range" {
+  command = plan
+
+  variables {
+    backup_enabled     = true
+    backup_retain_days = 0
+  }
+
+  expect_failures = [var.backup_retain_days]
+}
+
+run "backup_schedule_fields" {
+  command = plan
+
+  variables {
+    backup_enabled       = true
+    backup_cron_schedule = "daily"
+  }
+
+  expect_failures = [var.backup_cron_schedule]
+}
+
+run "kubernetes_patch_version" {
+  command = plan
+
+  variables {
+    kubernetes_version = "1.36.4-gke.1469000"
+  }
+
+  expect_failures = [var.kubernetes_version]
 }
 
 run "pod_pids_limit_range" {

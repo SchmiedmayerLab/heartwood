@@ -546,6 +546,9 @@ class ProjectData:
                 if self._run_copy(namespace, session, plan):
                     break
             else:
+                # A session that holds a complete volume of this content launched above
+                # without a copy. The copy verifies every object, so no volume is completed
+                # without an object that the object store does not hold.
                 raise SessionError("the project data could not be copied")
             kubernetes.apply(
                 {

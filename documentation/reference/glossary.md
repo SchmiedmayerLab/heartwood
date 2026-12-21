@@ -42,6 +42,12 @@ SPDX-License-Identifier: MIT
 **Authorization Domain**
 : A Terra access restriction that limits a workspace and its data to members of named groups.
 
+**Backup for GKE**
+: A Google Cloud service that stores the Kubernetes objects and Persistent Disk snapshots of selected namespaces of a GKE cluster outside the cluster and restores them into a cluster; the Kubernetes reference platform can use it as an option of its GKE deployment.
+
+**Backup plan**
+: The Backup for GKE resource that names the cluster, the namespaces, the schedule and the retention of a series of backups.
+
 **Calico**
 : A Kubernetes network plugin that enforces NetworkPolicy; the Kubernetes cluster stage installs it on kind.
 
@@ -74,6 +80,9 @@ SPDX-License-Identifier: MIT
 
 **Credential placeholder**
 : A stand-in value the sandbox's inference transport substitutes for the real provider credential, so the worker never holds that credential.
+
+**Crash consistency**
+: The property of a volume backup that holds what was on the disk at one moment, as after a loss of power; a database recovers from it as from a crash, and several volumes backed up this way need not show the same moment.
 
 **Cross-site request forgery (CSRF)**
 : An attack in which another page makes a browser send a request with the cookies of a site where the person is signed in; the platform console refuses such requests by their origin and a per-session token.
@@ -311,6 +320,9 @@ SPDX-License-Identifier: MIT
 
 **Responses API**
 : OpenAI's current API shape for model responses, tool calls, and related agent interactions.
+
+**Restore plan**
+: The Backup for GKE resource that names the backup plan, the target cluster and what restores of that plan bring back; the reference platform's deployment tool creates one for a restore and deletes it afterwards.
 
 **Result release**
 : A separate researcher decision that discloses an outside operation's result, by exact content, to the worker and its model route.

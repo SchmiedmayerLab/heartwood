@@ -102,6 +102,15 @@ def test_the_catalog_holds_each_dataset_file_with_its_size_and_checksum(
         _named(objects, "ConfigMap", "heartwood-data")["data"]["seed.json"]
     )
     assert {item.file.name for item in seed.objects} == set(stored)
+    # Every object of the catalog is written at each installation and upgrade, so an
+    # object store that lacks one, as after a restore from an earlier time, receives it.
+    assert {(item.bucket, item.key, item.sha256) for item in seed.objects} == {
+        (entry.bucket, entry.key, entry.item.sha256)
+        for project in catalog.projects
+        for entry in catalog.entries(project.id)
+    }
+    hook = _named(objects, "Job", "heartwood-data-bootstrap")["metadata"]["annotations"]
+    assert hook["helm.sh/hook"] == "post-install,post-upgrade"
 
 
 def test_a_dataset_file_that_is_missing_fails_the_rendering(tmp_path: Path) -> None:
