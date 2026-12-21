@@ -826,6 +826,7 @@ The console API forwards these requests to the control service with a token that
 | Console request | Control service request |
 |---|---|
 | `GET /api/projects` | `GET /v1/projects` |
+| `POST /api/invitations/redemption` | `POST /v1/invitations/redemption` |
 | `GET /api/administration` | `GET /v1/administration` |
 | `POST /api/operations` | `POST /v1/operations` |
 | `POST /api/operations/proposals` | `POST /v1/operations/proposals` |

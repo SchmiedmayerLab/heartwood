@@ -164,13 +164,19 @@ def test_a_member_launches_in_a_registry_only_project(cluster: Cluster, pod: str
         },
     )
     assert status == 200
-    status, _ = _redeem(
-        cluster, pod, console_token(cluster, pod, username), invitation["invitation"]["code"]
+    member = _signed_in(cluster, pod, username)
+    assert _projects(member).projects == ()
+    status, redemption = console.change(
+        member,
+        "/api/invitations/redemption",
+        {"code": invitation["invitation"]["code"]},
+        csrf=console.csrf(member),
     )
     assert status == 200
 
     try:
-        member = _signed_in(cluster, pod, username)
+        assert redemption["project"] == project
+        assert redemption["role"] == "researcher"
         _, answer = console.submit_launch(
             member, _offer(_project(member, project), "session.launch")
         )

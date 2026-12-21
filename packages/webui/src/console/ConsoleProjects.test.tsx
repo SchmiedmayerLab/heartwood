@@ -73,12 +73,72 @@ describe("ConsoleProjects", () => {
   it("says that the person is a member of no project", async () => {
     mockFetch({ "/api/projects": [answer(200, empty)] });
     render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={vi.fn()} />);
-    expect(screen.getByRole("status")).toHaveTextContent(
-      "Loading your projects.",
+    expect(screen.getByText("Loading your projects.")).toHaveAttribute(
+      "role",
+      "status",
     );
     expect(
       await screen.findByText(/You are not a member of a project/),
     ).toBeVisible();
+  });
+
+  it("redeems an invitation as a signed-in nonmember and refreshes projects", async () => {
+    const fetchMock = mockFetch({
+      "/api/projects": [answer(200, empty), answer(200, steady)],
+      "/api/invitations/redemption": [
+        answer(200, { project: "demo", role: "researcher", sequence: 7 }),
+      ],
+    });
+    render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={vi.fn()} />);
+    await screen.findByText(/You are not a member of a project/);
+    fireEvent.click(screen.getByText("Redeem an Invitation"));
+    const input = screen.getByLabelText("Invitation code");
+    fireEvent.input(input, { target: { value: "synthetic-invitation-code" } });
+    fireEvent.click(screen.getByRole("button", { name: "Redeem invitation" }));
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/invitations/redemption",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ code: "synthetic-invitation-code" }),
+      }),
+    );
+    const request = fetchMock.mock.calls.find(
+      ([path]) => path === "/api/invitations/redemption",
+    )?.[1];
+    expect(new Headers(request?.headers).get("X-Heartwood-CSRF")).toBe(
+      "csrf-1",
+    );
+    expect(input).toHaveValue("");
+    expect(await screen.findByText("You joined demo.")).toBeVisible();
+    const demo = await screen.findByRole("region", { name: "demo" });
+    expect(within(demo).getByRole("button", { name: "Launch" })).toBeEnabled();
+  });
+
+  it("clears a refused invitation code without displaying it", async () => {
+    const fetchMock = mockFetch({
+      "/api/projects": [answer(200, empty)],
+      "/api/invitations/redemption": [
+        answer(403, { error: "synthetic-invitation-code" }),
+      ],
+    });
+    render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={vi.fn()} />);
+    await screen.findByText(/You are not a member of a project/);
+    fireEvent.click(screen.getByText("Redeem an Invitation"));
+    const input = screen.getByLabelText("Invitation code");
+    fireEvent.input(input, { target: { value: "synthetic-invitation-code" } });
+    fireEvent.click(screen.getByRole("button", { name: "Redeem invitation" }));
+    expect(
+      await screen.findByText(
+        /Reload the page or sign in again before retrying/,
+      ),
+    ).toBeVisible();
+    expect(input).toHaveValue("");
+    expect(screen.queryByText(/synthetic-invitation-code/)).toBeNull();
+    expect(
+      fetchMock.mock.calls.filter(
+        ([path]) => path === "/api/invitations/redemption",
+      ),
+    ).toHaveLength(1);
   });
 
   it("renders each project as a system view with its own controls", async () => {

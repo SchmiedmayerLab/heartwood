@@ -185,22 +185,25 @@ def test_an_invitation_to_an_unknown_project_is_refused(platform: Platform) -> N
 # Redemption
 
 
-def test_redemption_makes_the_redeemer_a_member_once(platform: Platform) -> None:
-    code = _invite(platform, _OWNER, role="owner").json()["invitation"]["code"]
+@pytest.mark.parametrize(("issuer", "recipient"), [(_OWNER, _OUTSIDER), (_ADMIN, _ADMIN)])
+def test_redemption_makes_the_redeemer_a_member_once(
+    platform: Platform, issuer: str, recipient: str
+) -> None:
+    code = _invite(platform, issuer, role="owner").json()["invitation"]["code"]
 
-    redeemed = _redeem(platform, _OUTSIDER, code, email=_EMAIL, email_verified=True)
+    redeemed = _redeem(platform, recipient, code, email=_EMAIL, email_verified=True)
 
     assert redeemed.status_code == 200, redeemed.text
     assert redeemed.json()["project"] == "demo"
     assert redeemed.json()["role"] == "owner"
     with platform.registry.change() as state:
-        assert state.role(_OUTSIDER, "demo") == "owner"
+        assert state.role(recipient, "demo") == "owner"
     entry = platform.journal.entries()[-1]
     assert entry["outcome"] == "applied"
-    assert entry["actor"] == _id(_OUTSIDER)
+    assert entry["actor"] == _id(recipient)
     assert _operation(entry)["kind"] == "invitation.redeem"
     # Single use: the code names no invitation any more, for anybody.
-    for subject in (_OUTSIDER, "0b9f5d1e-7c64-4f0e-9d53-6f6f3f0f1a20"):
+    for subject in (recipient, "0b9f5d1e-7c64-4f0e-9d53-6f6f3f0f1a20"):
         again = _redeem(platform, subject, code)
         assert again.status_code == 404
         assert again.json() == {"error": "no valid invitation has this code"}
