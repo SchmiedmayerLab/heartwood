@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from subprocess import CompletedProcess
+from typing import TypedDict
 from unittest.mock import Mock
 from urllib.parse import urlencode
 
@@ -26,6 +27,10 @@ _SESSION_DOMAIN = "sessions.example.test"
 
 
 gateway_hosts = installed_gateway_hosts
+
+
+class _ConsoleOptions(TypedDict, total=False):
+    base: str
 
 
 @pytest.fixture(scope="module")
@@ -93,7 +98,7 @@ def test_console_sign_in_uses_one_origin(
         ]
     )
     monkeypatch.setattr(console, "fetch", fetch)
-    options = {"base": origin} if origin else {}
+    options: _ConsoleOptions = {"base": origin} if origin else {}
     _served(browser, **options)
     console.sign_in(browser, **options)
     assert console.session(browser, **options) == (200, {"name": "researcher"})
