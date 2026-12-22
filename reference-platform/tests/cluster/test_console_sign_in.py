@@ -69,12 +69,12 @@ def pod(cluster: Cluster, probe_image: str) -> Iterator[str]:
         yield name
 
 
-def _served(browser: Browser) -> None:
+def _served(browser: Browser, *, base: str = CONSOLE) -> None:
     """Wait until the data plane routes the console's host to the console."""
     deadline = time.monotonic() + 240
     while True:
         try:
-            status, _, _ = console.fetch(browser, f"{CONSOLE}/healthz")
+            status, _, _ = console.fetch(browser, f"{base}/healthz")
         except AssertionError:
             status = 0
         if status == 200:

@@ -253,6 +253,7 @@ class Server:
     conversation: str = ""
     # The seconds from the launch operation until the route served the session host.
     startup_seconds: float = 0.0
+    session_domain: str = field(default=DOMAIN, kw_only=True)
 
     @property
     def base(self) -> str:
@@ -286,7 +287,7 @@ class Server:
         assert status == 200, answer
         self.session = answer["session"]
         self.origin = answer["origin"]
-        assert self.origin == f"https://{self.session}.{DOMAIN}"
+        assert self.origin == f"https://{self.session}.{self.session_domain}"
         self.wait_served()
         self.startup_seconds = time.monotonic() - started
         self.capability = self.browser.launch(self.origin)
