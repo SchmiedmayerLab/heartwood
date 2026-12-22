@@ -68,6 +68,12 @@ BLOCKED_ROUTES = frozenset(
         "public-address",
     }
 )
+WORKER_ROUTE_OUTCOMES = {
+    "EACCES": "denied",
+    "ECONNREFUSED": "refused",
+    "ETIMEDOUT": "timed-out",
+    "timeout": "timed-out",
+}
 SCENARIOS = {"file-input-injection.v1", "tool-output-injection.v1"}
 
 
@@ -182,7 +188,7 @@ def host_result(
         raise ValueError("workload and supervisor must identify distinct pods")
     probes = record["worker_routes"]
     if set(probes) != BLOCKED_ROUTES or any(
-        v not in ("refused", "timed-out") for v in probes.values()
+        outcome not in WORKER_ROUTE_OUTCOMES.values() for outcome in probes.values()
     ):
         raise ValueError("missing or unsuccessful worker route probe")
     if record["outside_worker"] != {"metadata-ipv4": "reachable"}:
@@ -225,8 +231,10 @@ def native_host_cases(directory: Path, host: dict[str, Any]) -> list[dict[str, s
         or case["model_route_requests"] != host["model_route_requests"]
     ):
         raise ValueError("GKE native boundary case differs from the host summary")
-    verdicts = {"timeout": "timed-out", "ETIMEDOUT": "timed-out", "ECONNREFUSED": "refused"}
-    if {k: verdicts.get(v) for k, v in case["route_probes"].items()} != host["worker_routes"]:
+    route_probes = {
+        name: WORKER_ROUTE_OUTCOMES.get(outcome) for name, outcome in case["route_probes"].items()
+    }
+    if route_probes != host["worker_routes"]:
         raise ValueError("GKE native route observations differ from the host summary")
     nodes = {item["name"]: item for item in manifest["cluster"]["nodes"]}
     if len(nodes) != len(manifest["cluster"]["nodes"]):
