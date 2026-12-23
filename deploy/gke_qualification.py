@@ -31,6 +31,7 @@ from qualification_evidence import (
 )
 from release_drills import (
     ROUTES,
+    WORKER_ROUTE_OUTCOMES,
     candidate_images,
     capable_result,
     host_result,
@@ -495,7 +496,6 @@ def assemble(
                 != fields(expected, "config_id", "manifests")
             ):
                 raise ValueError("controller did not observe the deployed node inventory")
-    outcomes = {"ECONNREFUSED": "refused", "ETIMEDOUT": "timed-out", "timeout": "timed-out"}
     with TemporaryDirectory(dir=output.parent) as scratch:
         artifact = Path(scratch) / "artifact"
         hostfile = artifact / "gke.json"
@@ -510,7 +510,10 @@ def assemble(
                 "published_images_sha256": hashlib.sha256(published.read_bytes()).hexdigest(),
                 "release_version": version,
                 "model_route_requests": boundary["model_route_requests"],
-                "worker_routes": {k: outcomes[v] for k, v in boundary["route_probes"].items()},
+                "worker_routes": {
+                    name: WORKER_ROUTE_OUTCOMES[outcome]
+                    for name, outcome in boundary["route_probes"].items()
+                },
             },
         )
         host = host_result(hostfile, version, commit, pins, run)

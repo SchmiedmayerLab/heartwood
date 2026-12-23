@@ -2272,6 +2272,8 @@ def test_gke_managed_routes_run_nothing_without_declared_routes(
     "change",
     [
         "complete",
+        "open-route",
+        "unknown-route-outcome",
         "other-session",
         "other-worker",
         "missing-inspection",
@@ -2324,7 +2326,19 @@ def test_gke_producer_artifact_reaches_release_consumer(
     boundary["gke_inspection"] = producer.fields(host, "workload", "supervisor", "outside_worker")
     if change == "missing-inspection":
         del boundary["gke_inspection"]["outside_worker"]
+    boundary["route_probes"].update(
+        {
+            "metadata-ipv4": "EACCES",
+            "cluster-dns-tcp": "ETIMEDOUT",
+            "cluster-dns-udp": "timeout",
+        }
+    )
+    if change == "open-route":
+        boundary["route_probes"]["metadata-ipv4"] = "connected"
+    elif change == "unknown-route-outcome":
+        boundary["route_probes"]["metadata-ipv4"] = "unknown"
     producer.write(boundary_path, boundary)
+    producer.write(native / evidence.DRILLS, evidence.drill_results(native))
     evidence.write_checksums(native)
     profile = producer.QualificationModelProfile(
         **producer.read(managed / evidence.MANIFEST)["requested_model_profile"]
@@ -2392,6 +2406,12 @@ def test_gke_producer_artifact_reaches_release_consumer(
             assert "managed infrastructure cleanup did not complete" in rejected.stderr
         return
     producer.assemble(*arguments)
+    expected_probes = host["worker_routes"] | {
+        "metadata-ipv4": "denied",
+        "cluster-dns-tcp": "timed-out",
+        "cluster-dns-udp": "timed-out",
+    }
+    assert producer.read(target / "gke.json")["worker_routes"] == expected_probes
     assert (target / "review.txt").read_text() == _APPROVED + "\n"
     assert "action_decisions" not in producer.read(target / "route-1" / producer.MODEL)
     archive = Path(shutil.make_archive(str(tmp_path / "produced"), "zip", target))
