@@ -44,7 +44,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import console
 import pytest
@@ -143,23 +143,61 @@ def _state_claims(cluster: Cluster) -> list[str]:
     return sorted(name for name in _claims(cluster) if name.split("/")[0] in _STATE_NAMESPACES)
 
 
+class _GatewayHosts(NamedTuple):
+    session_domain: str
+    console_origin: str
+
+
+@pytest.fixture(scope="module")
+def gateway_hosts(cluster: Cluster) -> _GatewayHosts:
+    """Read the session and console HTTPS hosts from this phase's installed test Gateway."""
+    result = cluster.kubectl(
+        "get",
+        f"--namespace={PLATFORM}",
+        "gateway.gateway.networking.k8s.io",
+        "heartwood-sessions",
+        "--output=json",
+    )
+    assert result.returncode == 0, result.stderr
+    hosts = {
+        listener["name"]: listener["hostname"]
+        for listener in json.loads(result.stdout)["spec"]["listeners"]
+        if listener["protocol"] == "HTTPS" and listener["port"] == 443
+    }
+    wildcard = hosts.get("https", "")
+    console_host = hosts.get("console", "")
+    assert wildcard.startswith("*."), "Missing wildcard session listener"
+    assert wildcard[2:], "Missing session domain"
+    assert console_host, "Missing console listener hostname"
+    assert "*" not in console_host, "Expected an exact console listener hostname"
+    return _GatewayHosts(wildcard[2:], f"https://{console_host}")
+
+
 # The seed phase.
 
 
 @pytest.fixture(scope="module")
 def seeded(
-    cluster: Cluster, probe_image: str, request: pytest.FixtureRequest
+    cluster: Cluster, probe_image: str, request: pytest.FixtureRequest, gateway_hosts: _GatewayHosts
 ) -> Iterator[dict[str, Any]]:
     if _phase(request) != "seed":
         pytest.skip("the seed phase runs with --restore-phase seed")
     record_file = _record_file(request)
     with probe(cluster, "hw-restore-seed", probe_image) as pod:
-        stopped = Server(Browser(cluster, pod, _STOPPED_RESEARCHER), _PROJECT)
+        stopped = Server(
+            Browser(cluster, pod, _STOPPED_RESEARCHER),
+            _PROJECT,
+            session_domain=gateway_hosts.session_domain,
+        )
         stopped.start()
         stopped.connect(_ROUTE, _MODEL)
         stopped_events = stopped.events()
         stopped.stop()
-        running = Server(Browser(cluster, pod, _RESEARCHER), _PROJECT)
+        running = Server(
+            Browser(cluster, pod, _RESEARCHER),
+            _PROJECT,
+            session_domain=gateway_hosts.session_domain,
+        )
         group, operation, task = _start_work(running)
         token, budget, carried = _worker_key(cluster, running.session)
         # The proxy records the spending of the turn's model request after it ended.
@@ -269,16 +307,22 @@ def pod(cluster: Cluster, probe_image: str, record: dict[str, Any]) -> Iterator[
         yield name
 
 
-def _server(cluster: Cluster, pod: str, researcher: str, session: dict[str, Any]) -> Server:
-    server = Server(Browser(cluster, pod, researcher), _PROJECT)
+def _server(
+    cluster: Cluster, pod: str, researcher: str, session: dict[str, Any], hosts: _GatewayHosts
+) -> Server:
+    server = Server(
+        Browser(cluster, pod, researcher), _PROJECT, session_domain=hosts.session_domain
+    )
     server.session = session["session"]
     server.conversation = session["conversation"]
     return server
 
 
 @pytest.fixture(scope="module")
-def running(exact: dict[str, Any], cluster: Cluster, pod: str) -> Iterator[Server]:
-    server = _server(cluster, pod, _RESEARCHER, exact["running"])
+def running(
+    exact: dict[str, Any], cluster: Cluster, pod: str, gateway_hosts: _GatewayHosts
+) -> Iterator[Server]:
+    server = _server(cluster, pod, _RESEARCHER, exact["running"], gateway_hosts)
     try:
         yield server
     finally:
@@ -365,13 +409,15 @@ def test_verify_the_job_failed_and_is_settled_within_its_run_time_limit(
     assert datetime.fromisoformat(str(ended)) > datetime.fromisoformat(str(started))
 
 
-def test_verify_sign_in_works(snapshot: state.Snapshot, cluster: Cluster, pod: str) -> None:
+def test_verify_sign_in_works(
+    snapshot: state.Snapshot, cluster: Cluster, pod: str, gateway_hosts: _GatewayHosts
+) -> None:
     # The stores were read before this first change of the restored platform.
     del snapshot
     browser = Browser(cluster, pod, _STOPPED_RESEARCHER)
-    _served(browser)
-    console.sign_in(browser)
-    status, answer = console.session(browser)
+    _served(browser, base=gateway_hosts.console_origin)
+    console.sign_in(browser, base=gateway_hosts.console_origin)
+    status, answer = console.session(browser, base=gateway_hosts.console_origin)
     assert status == 200
     assert set(answer) == {"name", "csrf_token"}
     token = console_token(cluster, pod)
@@ -381,11 +427,15 @@ def test_verify_sign_in_works(snapshot: state.Snapshot, cluster: Cluster, pod: s
 
 
 def test_verify_the_stopped_session_launches_on_its_journal(
-    exact: dict[str, Any], restored: dict[str, Any], cluster: Cluster, pod: str
+    exact: dict[str, Any],
+    restored: dict[str, Any],
+    cluster: Cluster,
+    pod: str,
+    gateway_hosts: _GatewayHosts,
 ) -> None:
     del restored
     saved = exact["stopped"]
-    server = _server(cluster, pod, _STOPPED_RESEARCHER, saved)
+    server = _server(cluster, pod, _STOPPED_RESEARCHER, saved, gateway_hosts)
     try:
         assert _session_state(server) == "stopped"
         server.start()
@@ -464,10 +514,14 @@ def scheduled(record: dict[str, Any], request: pytest.FixtureRequest) -> dict[st
 
 
 def test_verify_a_turn_that_ran_at_a_scheduled_backup_reads_as_interrupted(
-    scheduled: dict[str, Any], snapshot: state.Snapshot, cluster: Cluster, pod: str
+    scheduled: dict[str, Any],
+    snapshot: state.Snapshot,
+    cluster: Cluster,
+    pod: str,
+    gateway_hosts: _GatewayHosts,
 ) -> None:
     del snapshot
-    server = _server(cluster, pod, _RESEARCHER, scheduled["running"])
+    server = _server(cluster, pod, _RESEARCHER, scheduled["running"], gateway_hosts)
     if _session_state(server) != "stopped":
         pytest.skip("the backup holds no session of the running researcher")
     try:

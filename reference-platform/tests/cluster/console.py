@@ -55,31 +55,31 @@ def fetch(
 
 
 def sign_in(
-    browser: Browser, *, fresh: bool = False
+    browser: Browser, *, fresh: bool = False, base: str = CONSOLE
 ) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
     """Sign in at the console through Keycloak; return the headers of the start and the callback.
 
     A browser with a live Keycloak session returns at once, unless ``fresh`` asks for the
     password again.
     """
-    status, started, _ = fetch(browser, f"{CONSOLE}/oauth/sign-in{'?fresh=1' if fresh else ''}")
+    status, started, _ = fetch(browser, f"{base}/oauth/sign-in{'?fresh=1' if fresh else ''}")
     assert status == 302, status
     (location,) = started["location"]
-    assert parse_qs(urlsplit(location).query)["redirect_uri"] == [f"{CONSOLE}/oauth/callback"]
+    assert parse_qs(urlsplit(location).query)["redirect_uri"] == [f"{base}/oauth/callback"]
     callback = browser.keycloak(location)
-    assert callback.startswith(f"{CONSOLE}/oauth/callback?"), callback.partition("?")[0]
+    assert callback.startswith(f"{base}/oauth/callback?"), callback.partition("?")[0]
     status, finished, _ = fetch(browser, callback)
     assert status == 302, status
     assert finished["location"] == ["/"]
     return started, finished
 
 
-def session(browser: Browser) -> tuple[int, dict[str, Any]]:
+def session(browser: Browser, *, base: str = CONSOLE) -> tuple[int, dict[str, Any]]:
     """Return the console's session answer; an answer that is no JSON object reads as empty.
 
     While the data plane or the console restarts, the answer can be an error page.
     """
-    status, _, text = fetch(browser, f"{CONSOLE}/api/session")
+    status, _, text = fetch(browser, f"{base}/api/session")
     try:
         answer = json.loads(text)
     except ValueError:
